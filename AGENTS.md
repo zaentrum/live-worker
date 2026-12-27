@@ -46,15 +46,16 @@ go test -race -timeout 15m ./...
 `.github/workflows/ci.yml` runs these on every pull request with the FFmpeg
 environment above. `internal/worker` and `internal/e2e` run the real worker on
 the CPU (libx264, swscale, zscale) against the synthetic titles in `testdata/`
-(made by `testdata/make.sh`); `internal/e2e` builds `cmd/live-worker-slot`
+(made by `testdata/make.sh` and, for the subtitle tests, by
+`testdata/make-subs.sh`, which needs `mkvmerge`); `internal/e2e` builds `cmd/live-worker-slot`
 first and skips when that fails, and a worker test skips without zscale.
 Without FFmpeg, the packages that need none (the supervisor's tests run it
 against fake worker processes):
 
 ```sh
 CGO_ENABLED=0 go test ./api/... ./client/... ./cmaf/... ./internal/config/... \
-  ./internal/media/... ./internal/paths/... ./internal/seg/... ./internal/subtitle/... \
-  ./internal/supervisor/...
+  ./internal/media/... ./internal/mkvsub/... ./internal/paths/... ./internal/seg/... \
+  ./internal/subtitle/... ./internal/supervisor/...
 ```
 
 ## Run it

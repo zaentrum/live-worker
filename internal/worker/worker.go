@@ -118,6 +118,8 @@ type worker struct {
 	chainPref  sync.Map // hdr kind -> filter chain name that configured
 	inits      sync.Map // init key -> *output
 	nInits     atomic.Int64
+	texts      keptTexts // the subtitles of the last file read through
+	noIndex    bool      // tests: read every subtitle by demuxing
 	stats      struct {
 		jobs, ok, failed             atomic.Int64
 		inputsReused, decodersReused atomic.Int64
@@ -549,9 +551,10 @@ func (w *worker) handleSubtitle(rw http.ResponseWriter, r *http.Request) {
 	subtitleJobInfo(j, req)
 	var doc []byte
 	var cues int
+	var how string
 	_, err := w.slot(r.Context(), j, func() error {
 		var err error
-		doc, cues, err = w.runSubtitle(r.Context(), j, req)
+		doc, cues, how, err = w.runSubtitle(r.Context(), j, req)
 		return err
 	})
 	if err != nil {
@@ -563,7 +566,7 @@ func (w *worker) handleSubtitle(rw http.ResponseWriter, r *http.Request) {
 	h.Set("Content-Type", "text/vtt; charset=utf-8")
 	h.Set(api.HeaderJob, j.id)
 	h.Set(api.HeaderSlot, w.cfg.ID)
-	h.Set(api.HeaderResult, api.EncodeResult(api.Result{Job: j.id, Slot: w.cfg.ID, Path: "demux", Frames: cues,
+	h.Set(api.HeaderResult, api.EncodeResult(api.Result{Job: j.id, Slot: w.cfg.ID, Path: how, Frames: cues,
 		Bytes: len(doc), Timing: api.Timing{Total: since(j.created)}}))
 	h.Set("Content-Length", strconv.Itoa(len(doc)))
 	rw.WriteHeader(http.StatusOK)

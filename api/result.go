@@ -30,7 +30,8 @@ type Result struct {
 	Slot string `json:"slot,omitempty"`
 	// Path is the pipeline that made it: cuda, cuda+libplacebo,
 	// cuda+libplacebo-roundtrip, cuda+zscale-tonemap, cpu,
-	// cpu+zscale-tonemap; aac for audio.
+	// cpu+zscale-tonemap; aac for audio; for subtitles index (read by the
+	// file's index), demux (the file read through) or kept (from such a read).
 	Path    string `json:"path"`
 	Encoder string `json:"encoder,omitempty"`
 	Index   int    `json:"index"`

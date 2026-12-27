@@ -1,0 +1,261 @@
+package worker
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/zaentrum/live-worker/api"
+	"github.com/zaentrum/live-worker/internal/testmkv"
+)
+
+// read is one subtitle job, by the file's index or with it off, with nothing
+// kept from an earlier read.
+func (f *fixture) read(t *testing.T, path string, stream int, start float64, byIndex bool) (string, string, error) {
+	t.Helper()
+	f.w.noIndex, f.w.texts = !byIndex, keptTexts{}
+	defer func() { f.w.noIndex = false }()
+	return f.readKeeping(t, path, stream, start)
+}
+
+// readKeeping is read with what the worker kept.
+func (f *fixture) readKeeping(t *testing.T, path string, stream int, start float64) (string, string, error) {
+	t.Helper()
+	req := api.SubtitleRequest{Source: api.Source{Path: path}, Stream: stream, StartSec: start}
+	j := f.w.newJob(api.KindSubtitle, 0, 0, time.Minute)
+	doc, _, how, err := f.w.runSubtitle(context.Background(), j, req)
+	return string(doc), how, err
+}
+
+// same fails unless the file read by its index, and as the worker reads it
+// with the index at hand, gives the document a read of the whole file gives;
+// how names the way the worker has to take.
+func (f *fixture) same(t *testing.T, path string, stream int, start float64, how string) string {
+	t.Helper()
+	want, _, wantErr := f.read(t, path, stream, start, false)
+	got, took, err := f.read(t, path, stream, start, true)
+	switch {
+	case (err == nil) != (wantErr == nil):
+		t.Errorf("%s stream %d from %g: %v, a full read: %v", filepath.Base(path), stream, start, err, wantErr)
+	case got != want:
+		t.Errorf("%s stream %d from %g (%s):\n%s\nwant\n%s", filepath.Base(path), stream, start, took, got, want)
+	case err == nil && took != how:
+		t.Errorf("%s stream %d from %g: read by %q, want %q", filepath.Base(path), stream, start, took, how)
+	}
+	return want
+}
+
+// starts are where the documents are asked from: the start, every few seconds
+// to past the end, and the edges of the 30 seconds read before the start.
+func starts(end float64) []float64 {
+	out := []float64{0, 0.001, 29.999, 30, 30.001, 31, 31.007, 33, 61.007, 120.063, 126.25, 140, 170.07, end + 30, end + 100}
+	for s := 1.5; s < end+40; s += 3.7 {
+		out = append(out, s)
+	}
+	return out
+}
+
+// cue is the text of an event of a test file in its codec's block form.
+func cue(codec string, i int, text string) string {
+	if codec == "S_TEXT/ASS" {
+		return fmt.Sprintf("%d,0,Default,,0,0,0,,%s", i, text)
+	}
+	return text
+}
+
+// spec is a file of 200 s with a plain, an ASS, a compressed and a
+// header-stripped track: cues of every length, some without one, some at one
+// time, stretches without any.
+func spec() testmkv.Spec {
+	s := testmkv.Spec{Seconds: 200, Tracks: []testmkv.Track{
+		{Codec: "S_TEXT/UTF8"}, {Codec: "S_TEXT/ASS"}, {Codec: "S_TEXT/UTF8", Zlib: true},
+		{Codec: "S_TEXT/UTF8", Strip: []byte("- ")},
+	}}
+	ats := []int64{0, 900, 1000, 1000, 4999, 5000, 5001, 12000, 33000, 33100, 33200, 61007, 90000, 90063, 140000, 141000}
+	for n, track := range s.Tracks {
+		for i, at := range ats {
+			at += int64(n) * 7
+			duration := int64(900 + 400*(i%5))
+			switch i {
+			case 3:
+				duration = 80000 // still shows long after later ones have gone
+			case 6, 13:
+				duration = 0 // a block without a duration
+			}
+			text := fmt.Sprintf("track %d cue %d", n, i)
+			if track.Strip != nil {
+				text = "- " + text
+			}
+			s.Events = append(s.Events, testmkv.Event{Track: n, At: at, Duration: duration, Text: cue(track.Codec, i, text)})
+		}
+	}
+	return s
+}
+
+func (f *fixture) write(t *testing.T, name string, data []byte) string {
+	t.Helper()
+	p := filepath.Join(f.tmp, name)
+	if err := os.WriteFile(p, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// testdata/subs.mkv is what mkvmerge writes: its index and statistics serve.
+func TestSubtitlesByIndexAreTheFullReads(t *testing.T) {
+	f := newFixture(t)
+	p := filepath.Join(f.td, "subs.mkv")
+	for stream := range 3 {
+		for _, start := range starts(150) {
+			f.same(t, p, stream, start, readByIndex)
+		}
+		doc := f.same(t, p, stream, 0, readByIndex)
+		if n := strings.Count(doc, " --> "); n < 4 {
+			t.Errorf("stream %d: %d cues\n%s", stream, n, doc)
+		}
+	}
+	// The sign that stays from 10 s on is read from 35 s: it began within the 30
+	// seconds read before the start.
+	if doc := f.same(t, p, 0, 35, readByIndex); !strings.Contains(doc, "A sign that stays") || !strings.Contains(doc, "Last") {
+		t.Errorf("SubRip from 35 s:\n%s", doc)
+	}
+}
+
+func TestSubtitlesByIndexOfWrittenFiles(t *testing.T) {
+	f := newFixture(t)
+	data, _ := testmkv.Write(spec())
+	p := f.write(t, "written.mkv", data)
+	for stream := range 4 {
+		for _, start := range starts(200) {
+			f.same(t, p, stream, start, readByIndex)
+		}
+		if doc := f.same(t, p, stream, 0, readByIndex); strings.Count(doc, " --> ") != 16 {
+			t.Errorf("stream %d:\n%s", stream, doc)
+		}
+	}
+}
+
+// A file whose index does not prove itself is read through, and no line of it
+// is lost.
+func TestSubtitlesWithoutAProvenIndex(t *testing.T) {
+	entry := func(i int, change func(*testmkv.Entry) bool) func(int, *testmkv.Entry) bool {
+		return func(k int, e *testmkv.Entry) bool { return k != i || change(e) }
+	}
+	// Event 9 is the tenth cue of the first track.
+	for name, damage := range map[string]func(*testmkv.Spec){
+		"a part of the index": func(s *testmkv.Spec) {
+			s.Index = entry(9, func(*testmkv.Entry) bool { return false })
+		},
+		"an index of the start only": func(s *testmkv.Spec) {
+			s.Index = func(i int, _ *testmkv.Entry) bool { return s.Events[i].At < 30000 }
+		},
+		"no index":      func(s *testmkv.Spec) { s.NoIndex = true },
+		"no statistics": func(s *testmkv.Spec) { s.NoStats = true },
+		"statistics another program copied": func(s *testmkv.Spec) {
+			s.App, s.StatsApp = "Lavf61.7.100", "mkvmerge v1.0"
+		},
+		"older statistics": func(s *testmkv.Spec) { s.StatsDate = "2024-01-01 00:00:00" },
+		"an entry beside its block": func(s *testmkv.Spec) {
+			s.Index = entry(9, func(e *testmkv.Entry) bool { e.Relative++; return true })
+		},
+		"an entry in another Cluster": func(s *testmkv.Spec) {
+			s.Index = entry(9, func(e *testmkv.Entry) bool { e.Cluster += 11; return true })
+		},
+		"an entry past the file": func(s *testmkv.Spec) {
+			s.Index = entry(9, func(e *testmkv.Entry) bool { e.Cluster = 1 << 62; return true })
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t)
+			s := spec()
+			damage(&s)
+			data, _ := testmkv.Write(s)
+			p := f.write(t, "damaged.mkv", data)
+			for _, start := range []float64{0, 40, 91, 150, 300} {
+				f.same(t, p, 0, start, readByDemux)
+			}
+			if doc := f.same(t, p, 0, 0, readByDemux); strings.Count(doc, " --> ") != 16 || !strings.Contains(doc, "track 0 cue 9\n") {
+				t.Errorf("the whole track:\n%s", doc)
+			}
+		})
+	}
+}
+
+func TestSubtitlesOfACutOffFile(t *testing.T) {
+	f := newFixture(t)
+	data, err := os.ReadFile(filepath.Join(f.td, "subs.mkv"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	written, _ := testmkv.Write(spec())
+	for name, whole := range map[string][]byte{"subs": data, "written": written} {
+		n := len(whole)
+		for _, size := range []int{n / 3, n / 2, n * 3 / 4, n - 600, n - 100, n - 7} {
+			p := f.write(t, fmt.Sprintf("%s-%d.mkv", name, size), whole[:size])
+			for stream := range 3 {
+				for _, start := range []float64{0, 45, 130} {
+					// Where the cut took only the index's own end or the
+					// statistics, the file is read through; where it took
+					// neither, the index still serves.
+					want, _, wantErr := f.read(t, p, stream, start, false)
+					got, _, err := f.read(t, p, stream, start, true)
+					if (err == nil) != (wantErr == nil) || got != want {
+						t.Errorf("%s of %d bytes, stream %d from %g: %v\n%s\nwant %v\n%s", name, size, stream, start, err, got, wantErr, want)
+					}
+				}
+			}
+		}
+		// Half a file has neither index nor statistics.
+		if _, how, err := f.read(t, filepath.Join(f.tmp, fmt.Sprintf("%s-%d.mkv", name, n/2)), 0, 0, true); err == nil && how != readByDemux {
+			t.Errorf("half of %s: read by %q", name, how)
+		}
+	}
+}
+
+// A read through a file gives every text track of it: the other tracks asked
+// next are not read again.
+func TestSubtitlesKeptFromOneRead(t *testing.T) {
+	f := newFixture(t)
+	s := spec()
+	s.NoStats = true
+	data, _ := testmkv.Write(s)
+	p := f.write(t, "unindexed.mkv", data)
+	fresh := map[int]string{}
+	for stream := range 4 {
+		fresh[stream], _, _ = f.read(t, p, stream, 0, true)
+	}
+	f.w.texts = keptTexts{}
+	for i, stream := range []int{2, 0, 1, 3, 2} {
+		doc, how, err := f.readKeeping(t, p, stream, 0)
+		want := readKept
+		if i == 0 {
+			want = readByDemux
+		}
+		if err != nil || how != want || doc != fresh[stream] {
+			t.Errorf("request %d, stream %d: %v, read by %q want %q\n%s\nwant\n%s", i, stream, err, how, want, doc, fresh[stream])
+		}
+	}
+	// A request from a position reads from there, not from what was kept.
+	if _, how, err := f.readKeeping(t, p, 0, 100); err != nil || how != readByDemux {
+		t.Errorf("from 100 s: %v, read by %q", err, how)
+	}
+	// Another file at the same path is another title.
+	s.Events[0].Text = "changed"
+	data, _ = testmkv.Write(s)
+	f.write(t, "unindexed.mkv", data)
+	if err := os.Chtimes(p, time.Now(), time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if doc, how, err := f.readKeeping(t, p, 0, 0); err != nil || how != readByDemux || !strings.Contains(doc, "changed") {
+		t.Errorf("a changed file: %v, read by %q\n%s", err, how, doc)
+	}
+	// What a muxer of another kind wrote (ffmpeg's: no statistics) is read
+	// through.
+	if _, how, err := f.read(t, filepath.Join(f.td, "sdr.mkv"), 0, 0, true); err != nil || how != readByDemux {
+		t.Errorf("sdr.mkv: %v, read by %q", err, how)
+	}
+}
