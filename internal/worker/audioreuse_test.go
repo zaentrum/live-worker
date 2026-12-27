@@ -2,8 +2,14 @@ package worker
 
 import (
 	"bytes"
+	"context"
 	"math/rand"
+	"path/filepath"
+	"slices"
 	"testing"
+
+	"github.com/zaentrum/live-worker/api"
+	"github.com/zaentrum/live-worker/internal/testpkg"
 )
 
 // reused compares jobs on one worker, which reuses its input, with what a
@@ -88,6 +94,38 @@ func TestAudioSeekBackOnAReusedInput(t *testing.T) {
 				u.job(n, j.stream, j.at)
 			}
 		})
+	}
+}
+
+// A subtitle read moves its input about and reads every stream of it, which
+// would leave holes in the audio's index: it has an input of its own, and the
+// next audio job takes the one the audio job before left.
+func TestSubtitleReadKeepsItsInputToItself(t *testing.T) {
+	td, err := testpkg.Testdata()
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(td, "sdr.mkv")
+	r := newSeekRig(t, td)
+	r.w.decoders.max = 0
+	if got := r.audioAt(path, 0, 6, 13); failed(got) {
+		t.Fatalf("%s", got)
+	}
+	pooled := slices.Clone(r.w.inputs.idle[path])
+	if len(pooled) != 1 {
+		t.Fatalf("the pool holds %d inputs after an audio job", len(pooled))
+	}
+	// From the start and, past the 30 s read before it, after a seek.
+	for _, start := range []float64{0, 40} {
+		if _, err := r.c.Subtitle(context.Background(), api.SubtitleRequest{Source: api.Source{Path: path}, StartSec: start}); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(r.w.inputs.idle[path], pooled) {
+			t.Fatalf("after a subtitle read from %v s the pool holds another input", start)
+		}
+	}
+	if got, want := r.audioAt(path, 0, 0, 13), newSeekRig(t, td).audioAt(path, 0, 0, 13); failed(got) || !bytes.Equal(got, want) {
+		t.Errorf("the audio job after the subtitle reads differs from a fresh worker's: %.100s", got)
 	}
 }
 
