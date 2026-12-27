@@ -64,8 +64,14 @@ func (w *worker) runSubtitle(ctx context.Context, j *jobState, req api.SubtitleR
 	answer := func(cues []subtitle.Cue, how string) ([]byte, int, string, error) {
 		return subtitle.WebVTT(cues, req.StartSec), len(cues), how, nil
 	}
+	// What is opened here beside the libraries is the file the path check
+	// resolves the source to; "" (gone meanwhile) leaves the source to them.
+	path, err := w.roots.Check(req.Source.Path)
+	if err != nil {
+		path = ""
+	}
 	// A read from the start of the file is the same for every such request.
-	file, matroska := fileIdentity(req.Source.Path), strings.Contains(in.fc.InputFormat().Name(), "matroska")
+	file, matroska := fileIdentity(path), strings.Contains(in.fc.InputFormat().Name(), "matroska")
 	if from <= 0 && matroska {
 		if cues, ok := w.texts.get(file, req.Stream); ok {
 			return answer(cues, readKept)
@@ -73,7 +79,7 @@ func (w *worker) runSubtitle(ctx context.Context, j *jobState, req api.SubtitleR
 	}
 	if matroska && !w.noIndex {
 		j.setPhase("index")
-		cues, err := w.cuesByIndex(ctx, j, in, req, codec, from)
+		cues, err := w.cuesByIndex(ctx, j, in, path, req.Stream, codec, from)
 		switch {
 		case err == nil:
 			return answer(cues, readByIndex)
@@ -190,14 +196,15 @@ func cueOfPacket(codec string, tb astiav.Rational, origin float64, pkt *astiav.P
 	return cueOf(codec, tb, origin, pts, pkt.Duration(), pkt.Data())
 }
 
-// cuesByIndex are the cues a read of the file from from on (seconds, from the
-// start when not positive) would give, read by the file's index; an error that
-// wraps mkvsub.ErrUnproven when the file has to be read for them.
-func (w *worker) cuesByIndex(ctx context.Context, j *jobState, in *input, req api.SubtitleRequest, codec string, from float64) ([]subtitle.Cue, error) {
+// cuesByIndex are the cues a read of the file at path from from on (seconds,
+// from the start when not positive) would give for its subtitle stream stream,
+// read by the file's index; an error that wraps mkvsub.ErrUnproven when the
+// file has to be read for them.
+func (w *worker) cuesByIndex(ctx context.Context, j *jobState, in *input, path string, stream int, codec string, from float64) ([]subtitle.Cue, error) {
 	unproven := func(format string, a ...any) error {
 		return fmt.Errorf("%w: %s", mkvsub.ErrUnproven, fmt.Sprintf(format, a...))
 	}
-	file, err := os.Open(req.Source.Path)
+	file, err := os.Open(path)
 	if err != nil {
 		return nil, unproven("%v", err)
 	}
@@ -227,12 +234,12 @@ func (w *worker) cuesByIndex(ctx context.Context, j *jobState, in *input, req ap
 	}
 	tb := in.stream.TimeBase()
 	switch {
-	case streams != len(tracks) || req.Stream >= len(tracks) || tracks[req.Stream].Codec != codec:
+	case streams != len(tracks) || stream >= len(tracks) || tracks[stream].Codec != codec:
 		return nil, unproven("its tracks are not the streams")
 	case math.Abs(tb.Float64()-float64(f.Scale())/1e9) > 1e-15:
 		return nil, unproven("its timestamp scale is not the stream's")
 	}
-	blocks, err := f.Blocks(req.Stream)
+	blocks, err := f.Blocks(stream)
 	if err != nil {
 		return nil, err
 	}
