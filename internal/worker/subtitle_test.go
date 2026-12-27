@@ -212,7 +212,7 @@ func TestSubtitlesOfAReadThatFails(t *testing.T) {
 		start    float64
 		from, to int64 // the bytes that cannot be read
 	}{
-		"read through": {false, 0, int64(len(data)) / 2, at.Cues},
+		"read through":                   {false, 0, int64(len(data)) / 2, at.Cues},
 		"from a position, read through":  {false, 70, int64(len(data)) / 2, at.Cues},
 		"from a position, by the index":  {true, 100, int64(len(data)) / 4, at.Cues},
 		"from a position in the damage":  {false, 170, int64(len(data)) / 2, at.Cues},
