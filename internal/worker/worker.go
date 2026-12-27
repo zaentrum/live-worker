@@ -120,6 +120,8 @@ type worker struct {
 	nInits     atomic.Int64
 	texts      keptTexts // the subtitles of the last file read through
 	noIndex    bool      // tests: read every subtitle by demuxing
+	// beforeOpen, for tests, changes an input before the libraries open it.
+	beforeOpen func(*astiav.FormatContext)
 	stats      struct {
 		jobs, ok, failed             atomic.Int64
 		inputsReused, decodersReused atomic.Int64

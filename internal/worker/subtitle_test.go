@@ -3,11 +3,14 @@ package worker
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/asticode/go-astiav"
 
 	"github.com/zaentrum/live-worker/api"
 	"github.com/zaentrum/live-worker/internal/testmkv"
@@ -103,6 +106,95 @@ func (f *fixture) write(t *testing.T, name string, data []byte) string {
 		t.Fatal(err)
 	}
 	return p
+}
+
+// ownBytes makes the libraries read data in place of the files they open: a
+// disk that is slow, hangs or fails. read is asked before every read, with the
+// offset it starts at, and its error ends it.
+func (f *fixture) ownBytes(t *testing.T, data []byte, read func(offset int64) error) {
+	t.Helper()
+	f.w.beforeOpen = func(fc *astiav.FormatContext) {
+		offset := int64(0)
+		pb, err := astiav.AllocIOContext(16<<10, false, func(b []byte) (int, error) {
+			if err := read(offset); err != nil {
+				return 0, err
+			}
+			if offset >= int64(len(data)) {
+				return 0, io.EOF
+			}
+			n := copy(b, data[offset:])
+			offset += int64(n)
+			return n, nil
+		}, func(to int64, whence int) (int64, error) {
+			switch whence {
+			case io.SeekStart:
+				offset = to
+			case io.SeekCurrent:
+				offset += to
+			case io.SeekEnd:
+				offset = int64(len(data)) + to
+			default: // AVSEEK_SIZE
+				return int64(len(data)), nil
+			}
+			return offset, nil
+		}, nil)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		t.Cleanup(pb.Free)
+		fc.SetPb(pb)
+	}
+}
+
+// A read that fails is an error, wherever in the read it happens: never the
+// lines read so far, or none, as if they were the track.
+func TestSubtitlesOfAReadThatFails(t *testing.T) {
+	f := newFixture(t)
+	s := spec()
+	data, at := testmkv.Write(s)
+	p := f.write(t, "failing.mkv", data)
+	for name, c := range map[string]struct {
+		byIndex  bool
+		start    float64
+		from, to int64 // the bytes that cannot be read
+	}{
+		"read through": {false, 0, int64(len(data)) / 2, at.Cues},
+		"from a position, read through":  {false, 70, int64(len(data)) / 2, at.Cues},
+		"from a position, by the index":  {true, 100, int64(len(data)) / 4, at.Cues},
+		"from a position in the damage":  {false, 170, int64(len(data)) / 2, at.Cues},
+		"only the end of the file fails": {false, 0, at.Cues, int64(len(data))},
+	} {
+		f.ownBytes(t, data, func(offset int64) error {
+			if offset >= c.from && offset < c.to {
+				return astiav.ErrEio
+			}
+			return nil
+		})
+		doc, how, err := f.read(t, p, 0, c.start, c.byIndex)
+		if err == nil {
+			t.Errorf("%s: no error, read by %q\n%s", name, how, doc)
+		}
+		if _, ok := f.w.texts.get(fileIdentity(p), 0); ok {
+			t.Errorf("%s: its lines are kept", name)
+		}
+	}
+}
+
+// A file that ends early is not a failing read: the lines it has are served.
+func TestSubtitlesOfAFileThatEndsEarly(t *testing.T) {
+	f := newFixture(t)
+	s := spec()
+	s.NoStats = true
+	data, at := testmkv.Write(s)
+	for i := 1; i < 100; i++ {
+		n := int(at.FirstCluster) + (len(data)-int(at.FirstCluster))*i/100 + i
+		p := f.write(t, "short.mkv", data[:min(n, len(data))])
+		doc, _, err := f.read(t, p, 0, 0, false)
+		if err != nil || !strings.Contains(doc, "track 0 cue 0\n") {
+			t.Fatalf("%d of %d bytes: %v\n%s", n, len(data), err, doc)
+		}
+	}
 }
 
 // testdata/subs.mkv is what mkvmerge writes: its index and statistics serve.

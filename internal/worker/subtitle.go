@@ -16,6 +16,7 @@ import (
 	"github.com/zaentrum/live-worker/api"
 	"github.com/zaentrum/live-worker/internal/mkvsub"
 	"github.com/zaentrum/live-worker/internal/subtitle"
+	"github.com/zaentrum/live-worker/internal/worker/ffx"
 )
 
 // subtitleLookback is how far before the requested start reading begins: a
@@ -116,19 +117,14 @@ func (w *worker) runSubtitle(ctx context.Context, j *jobState, req api.SubtitleR
 		if err := j.check(ctx); err != nil {
 			return nil, 0, "", err
 		}
-		err := in.fc.ReadFrame(pkt)
-		if errors.Is(err, astiav.ErrEof) {
+		if err := in.fc.ReadFrame(pkt); err != nil {
+			// A file that ends early is at its end; a read that failed is no
+			// document.
+			if err := readFailure(j, in, err); err != nil {
+				return nil, 0, "", err
+			}
 			whole = true
 			break
-		}
-		if err != nil {
-			if r := j.abortReason(); r != "" {
-				return nil, 0, "", errAborted{r}
-			}
-			if len(cues) == 0 && j.packets.Load() == 0 {
-				return nil, 0, "", srcErr("read: %v", err)
-			}
-			break // a truncated file: the cues read are kept
 		}
 		j.progress()
 		if o := others[pkt.StreamIndex()]; o != nil {
@@ -167,6 +163,20 @@ func (w *worker) runSubtitle(ctx context.Context, j *jobState, req api.SubtitleR
 // start). Best effort: a container that cannot seek is read from the start.
 func (in *input) seekSubtitles(from float64) {
 	_ = in.fc.SeekFrame(-1, int64((from+in.origin)*1e6), astiav.NewSeekFlags(astiav.SeekFlagBackward))
+}
+
+// readFailure is what a read of in that ended with err failed of: nil at the
+// end of the file.
+func readFailure(j *jobState, in *input, err error) error {
+	if r := j.abortReason(); r != "" {
+		return errAborted{r}
+	}
+	if errors.Is(err, astiav.ErrEof) {
+		if err = ffx.IOError(in.fc); err == nil {
+			return nil
+		}
+	}
+	return srcErr("read: %v", err)
 }
 
 // cueOf is the cue of one event of a subtitle stream of codec: its time and
@@ -290,15 +300,8 @@ func (w *worker) fromSeek(ctx context.Context, j *jobState, in *input, blocks []
 		if err := j.check(ctx); err != nil {
 			return nil, err
 		}
-		err := in.fc.ReadFrame(pkt)
-		if errors.Is(err, astiav.ErrEof) {
-			return nil, nil
-		}
-		if err != nil {
-			if r := j.abortReason(); r != "" {
-				return nil, errAborted{r}
-			}
-			return nil, fmt.Errorf("%w: seek: %v", mkvsub.ErrUnproven, err)
+		if err := in.fc.ReadFrame(pkt); err != nil {
+			return nil, readFailure(j, in, err)
 		}
 		j.progress()
 		pos, ours := pkt.Pos(), pkt.StreamIndex() == in.stream.Index()

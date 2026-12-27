@@ -232,6 +232,9 @@ func (w *worker) openURL(j *jobState, url string, probe bool) (*input, error) {
 	defer opts.Free()
 	_ = opts.Set("fflags", inputFlags, 0)
 	_ = opts.Set("protocol_whitelist", protocols, 0)
+	if w.beforeOpen != nil {
+		w.beforeOpen(in.fc)
+	}
 	if err := in.fc.OpenInput(url, nil, opts); err != nil {
 		in.fc.Free()
 		in.fc = nil
