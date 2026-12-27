@@ -147,6 +147,59 @@ func (f *fixture) ownBytes(t *testing.T, data []byte, read func(offset int64) er
 	}
 }
 
+// gap is a file of 60 s with a line near its start and one near its end.
+func gap() ([]byte, testmkv.Layout) {
+	return testmkv.Write(testmkv.Spec{Seconds: 60, Rate: 48000, NoStats: true,
+		Tracks: []testmkv.Track{{Codec: "S_TEXT/UTF8"}},
+		Events: []testmkv.Event{{At: 1000, Duration: 500, Text: "first"}, {At: 59000, Duration: 500, Text: "last"}}})
+}
+
+// A read through a file takes as long as its disk lets it, over a long stretch
+// without a line of the track too: what it reads is its progress.
+func TestSubtitlesReadOverALongStretchWithoutALine(t *testing.T) {
+	f := newFixture(t)
+	data, at := gap()
+	p := f.write(t, "gap.mkv", data)
+	f.w.cfg.Stall = 600 * time.Millisecond
+	f.ownBytes(t, data, func(offset int64) error {
+		if offset > 1<<20 && offset < at.Cues {
+			time.Sleep(8 * time.Millisecond)
+		}
+		return nil
+	})
+	for start, want := range map[float64]string{0: "first", 40: "last"} {
+		f.w.texts = keptTexts{}
+		began := time.Now()
+		doc, err := f.c.Subtitle(context.Background(), api.SubtitleRequest{Source: api.Source{Path: p}, StartSec: start})
+		if err != nil || !strings.Contains(string(doc), want) || !strings.Contains(string(doc), "last") {
+			t.Errorf("from %g s: %v\n%s", start, err, doc)
+		}
+		if took := time.Since(began); took < 2*f.w.cfg.Stall {
+			t.Errorf("from %g s: the read took %s, too short to have stalled", start, took)
+		}
+	}
+}
+
+// A read that gives nothing at all for the stall time is ended.
+func TestASubtitleReadThatHangsIsEnded(t *testing.T) {
+	f := newFixture(t)
+	data, at := gap()
+	p := f.write(t, "gap.mkv", data)
+	f.w.cfg.Stall = 600 * time.Millisecond
+	hung := false
+	f.ownBytes(t, data, func(offset int64) error {
+		if !hung && offset > 1<<20 && offset < at.Cues {
+			hung = true
+			time.Sleep(2 * time.Second)
+		}
+		return nil
+	})
+	doc, err := f.c.Subtitle(context.Background(), api.SubtitleRequest{Source: api.Source{Path: p}})
+	if err == nil || !strings.Contains(err.Error(), "stalled") {
+		t.Errorf("%v\n%s", err, doc)
+	}
+}
+
 // A read that fails is an error, wherever in the read it happens: never the
 // lines read so far, or none, as if they were the track.
 func TestSubtitlesOfAReadThatFails(t *testing.T) {

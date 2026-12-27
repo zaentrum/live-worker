@@ -107,9 +107,10 @@ track, holding those bytes. Any other file (without statistics, as FFmpeg
 writes them; with a partial or damaged index) is read through, which takes as
 long as reading the file, and the other text tracks of it are kept from that
 read. `Live-Worker-Result`'s `path` says which way it was: `index`, `demux` or
-`kept`. The document is the same each way. A read that fails answers an error,
-never the lines read until then; a file that ends early gives the lines it
-has.
+`kept`. The document is the same each way. While a Matroska file is read
+through, every packet of it counts as progress. A read that fails answers an
+error, never the lines read until then; a file that ends early gives the lines
+it has.
 
 The answer to a segment is the rung's **init followed by the fragment**: the
 first `Live-Worker-Init-Length` bytes are the init (ftyp+moov), the rest the

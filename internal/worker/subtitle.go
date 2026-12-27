@@ -93,6 +93,9 @@ func (w *worker) runSubtitle(ctx context.Context, j *jobState, req api.SubtitleR
 		in.seekSubtitles(from)
 	}
 	j.setPhase("demux")
+	if matroska {
+		in.everyPacket()
+	}
 	// The other text subtitle tracks come through the same read.
 	others := map[int]*otherTrack{}
 	if from <= 0 && matroska {
@@ -102,7 +105,6 @@ func (w *worker) runSubtitle(ctx context.Context, j *jobState, req api.SubtitleR
 				continue
 			}
 			if c := s.CodecParameters().CodecID().Name(); n != req.Stream && subtitle.Supported(c) {
-				s.SetDiscard(astiav.DiscardDefault)
 				others[s.Index()] = &otherTrack{n: n, codec: c, tb: s.TimeBase()}
 			}
 			n++
@@ -163,6 +165,16 @@ func (w *worker) runSubtitle(ctx context.Context, j *jobState, req api.SubtitleR
 // start). Best effort: a container that cannot seek is read from the start.
 func (in *input) seekSubtitles(from float64) {
 	_ = in.fc.SeekFrame(-1, int64((from+in.origin)*1e6), astiav.NewSeekFlags(astiav.SeekFlagBackward))
+}
+
+// everyPacket makes the reads that follow return the packets of every stream,
+// not only those of the one picked: a Matroska file's other blocks are read
+// either way, and each one returned is progress, over a long stretch without a
+// line too. It comes after a seek, which goes by the picked stream alone.
+func (in *input) everyPacket() {
+	for _, s := range in.fc.Streams() {
+		s.SetDiscard(astiav.DiscardDefault)
+	}
 }
 
 // readFailure is what a read of in that ended with err failed of: nil at the
@@ -294,6 +306,7 @@ func (w *worker) fromSeek(ctx context.Context, j *jobState, in *input, blocks []
 		}
 	}
 	in.seekSubtitles(from)
+	in.everyPacket()
 	pkt := astiav.AllocPacket()
 	defer pkt.Free()
 	for {
