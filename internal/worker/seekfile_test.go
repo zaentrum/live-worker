@@ -40,7 +40,7 @@ type seekTrack struct {
 	// ahead: the track is stored this many seconds before the picture of the
 	// same moment (negative: after it).
 	ahead    float64
-	from, to float64 // where the track has sound (0, 0: all of it)
+	from, to float64    // where the track has sound (0, 0: all of it)
 	gap      [2]float64 // a stretch without sound within that
 	listed   bool       // the Cues list the track too
 }
