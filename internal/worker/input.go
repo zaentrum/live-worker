@@ -372,6 +372,7 @@ func (w *worker) seekAudio(ctx context.Context, j *jobState, in *input, src api.
 	} else {
 		in.loadIndex(audio)
 	}
+	j.progress()
 	switch {
 	case picture == nil || !reaches(picture, from):
 		if !reaches(audio, from) {
@@ -482,10 +483,13 @@ func (in *input) seekByPicture(ctx context.Context, j *jobState, picture *astiav
 		if r := j.abortReason(); r != "" {
 			return false, atStart, errAborted{r}
 		}
-		return false, atStart, nil
+	} else if found, err = in.holdFrom(ctx, j, from); err != nil {
+		return false, atStart, err
 	}
-	found, err = in.holdFrom(ctx, j, from)
-	return found, atStart, err
+	// The try is done, whatever it met: several on slow storage do not add up
+	// to the stall limit. A read that hangs never gets here.
+	j.progress()
+	return found, atStart, nil
 }
 
 // holdFrom reads audio up to the first block after from and holds what a read

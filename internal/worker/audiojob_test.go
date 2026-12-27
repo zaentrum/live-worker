@@ -36,3 +36,38 @@ func TestAudioSilenceIsBoundedByTheSegment(t *testing.T) {
 		t.Errorf("silence for an ended job: %v", err)
 	}
 }
+
+// A try by the picture's index is progress, also one that met no audio: several
+// on slow storage do not add up to the stall limit. An ended job stays ended.
+func TestAudioSeekTriesAreProgress(t *testing.T) {
+	dir := t.TempDir()
+	path := writeSeekFile(t, dir, "f", seekSpec{seconds: 120, picture: true, audio: []seekTrack{{clip: "sdr.mp4", from: 1000}}})
+	w := newSeekRig(t, dir).w
+	j := newJobState("test", "audio", time.Minute, 5*time.Second)
+	in, err := w.openFile(j, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer in.close()
+	if err := in.pick(astiav.MediaTypeAudio, 0); err != nil {
+		t.Fatal(err)
+	}
+	picture := in.picture()
+	in.loadIndex(picture)
+	j.lastProg.Store(0)
+	if found, _, err := in.seekByPicture(context.Background(), j, picture, 96, 2); found || err != nil {
+		t.Fatalf("found %v, %v: the track has no audio", found, err)
+	}
+	if j.lastProg.Load() == 0 {
+		t.Error("a try left no progress")
+	}
+	j.abort("stalled")
+	j.lastProg.Store(0)
+	var aborted errAborted
+	if _, _, err := in.seekByPicture(context.Background(), j, picture, 96, 2); !errors.As(err, &aborted) {
+		t.Errorf("a try of an ended job: %v", err)
+	}
+	if j.lastProg.Load() != 0 {
+		t.Error("a try of an ended job left progress")
+	}
+}
