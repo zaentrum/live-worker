@@ -27,6 +27,7 @@ type seekSpec struct {
 	// keyEvery marks every n-th of the clip's keyframes (one every 2 s) and
 	// lists only those: a longer keyframe distance.
 	keyEvery int
+	cueEvery int // list only every n-th of the marked keyframes: cues further apart
 	padding  int // bytes of filler in each picture frame, to give the file weight
 	cover    bool
 	noIndex  bool // no Cues
@@ -40,7 +41,8 @@ type seekTrack struct {
 	// same moment (negative: after it).
 	ahead    float64
 	from, to float64 // where the track has sound (0, 0: all of it)
-	listed   bool    // the Cues list the track too
+	gap      [2]float64 // a stretch without sound within that
+	listed   bool       // the Cues list the track too
 }
 
 type clip struct {
@@ -170,7 +172,7 @@ func writeSeekFile(t *testing.T, dir, name string, s seekSpec) string {
 		tracks = append(tracks, el(0xAE, elUint(0xD7, 1), elUint(0x73C5, 1), elUint(0x83, 1), elStr(0x86, c.codec),
 			el(0x63A2, c.extra), el(0xE0, elUint(0xB0, uint64(c.width)), elUint(0xBA, uint64(c.height))))...)
 		const frame = 1001.0 / 24000
-		keys := 0
+		keys, marked := 0, 0
 		for i := 0; float64(i)*frame < s.seconds; i++ {
 			k := i % len(c.data)
 			pts := float64(i/len(c.data))*c.length + c.pts[k]
@@ -180,13 +182,17 @@ func writeSeekFile(t *testing.T, dir, name string, s seekSpec) string {
 				fill = append(fill, 0x80)
 				data = slices.Concat(data, binary.BigEndian.AppendUint32(nil, uint32(len(fill))), fill)
 			}
-			key := false
+			key, cue := false, false
 			if c.key[k] {
 				key = keys%max(1, s.keyEvery) == 0
 				keys++
 			}
+			if key {
+				cue = marked%max(1, s.cueEvery) == 0
+				marked++
+			}
 			blocks = append(blocks, block{order: float64(i) * frame, ms: int64(math.Round(pts * 1000)), track: 1,
-				key: key, cue: key, opens: key, frames: [][]byte{data}})
+				key: key, cue: cue, opens: key, frames: [][]byte{data}})
 			end = math.Max(end, pts+frame)
 		}
 	}
@@ -207,7 +213,7 @@ func writeSeekFile(t *testing.T, dir, name string, s seekSpec) string {
 		at := func(i int) float64 { return float64(i) * float64(c.samples) / float64(c.rate) }
 		listedAt := -10.0
 		for i := 0; at(i) < to; {
-			if at(i) < tr.from {
+			if at(i) < tr.from || (at(i) >= tr.gap[0] && at(i) < tr.gap[1]) {
 				i++
 				continue
 			}

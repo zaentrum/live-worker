@@ -63,6 +63,9 @@ type input struct {
 	// audio stream, whether that index holds the stream.
 	indexed bool
 	listed  map[int]bool
+	// holed: the input was read by the picture's index, so the demuxer's index
+	// of the audio covers only what was read, with holes between.
+	holed bool
 }
 
 // timelineOf is what a job needs to write on its source rendition's own
@@ -408,6 +411,15 @@ func (w *worker) seekAudio(ctx context.Context, j *jobState, in *input, src api.
 // seek by: the file is then read from its start, and the time before the
 // audio is silence.
 func (w *worker) seekTrack(ctx context.Context, j *jobState, in *input, src api.Source, stream int, from float64) (*input, error) {
+	// A seek into a hole of the audio's index goes to the first entry after it,
+	// and what lies before would come out as silence.
+	if in.holed {
+		fresh, err := w.reopen(j, in, src, stream)
+		if err != nil {
+			return fresh, err
+		}
+		in = fresh
+	}
 	if _, _, met := ffx.IndexEnds(in.stream); !met && from <= in.origin {
 		if in.reused {
 			fresh, err := w.reopen(j, in, src, stream)
@@ -527,6 +539,7 @@ func (in *input) holds(audio, picture *astiav.Stream) bool {
 // back in the file. atStart says the seek was to the picture's first entry.
 func (in *input) seekByPicture(ctx context.Context, j *jobState, picture *astiav.Stream, from, margin float64) (found, atStart bool, err error) {
 	in.drop()
+	in.holed = true
 	ts := toTB(from-margin, picture.TimeBase())
 	if first, _, ok := ffx.IndexEnds(picture); ok && ts <= first {
 		ts, atStart = first, true
