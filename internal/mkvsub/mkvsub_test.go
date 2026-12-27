@@ -195,6 +195,39 @@ func TestEntryAtAnotherTracksBlock(t *testing.T) {
 	}
 }
 
+// The smallest track entry or content encoding is two bytes, and 16 MB of
+// Tracks hold millions of them: past a count, the file is read whole instead,
+// and no more of them is kept.
+func TestTooManyTracksOrEncodings(t *testing.T) {
+	el, uintEl := testmkv.El, testmkv.Uint
+	file := func(entries ...[]byte) []byte {
+		head := el(0x1A45DFA3, el(0x4282, []byte("matroska")))
+		return append(head, el(0x18538067, el(0x1654AE6B, entries...))...)
+	}
+	sub := func(extra ...[]byte) []byte {
+		return el(0xAE, append([][]byte{uintEl(0xD7, 1), uintEl(0x83, 17), el(0x86, []byte("S_TEXT/UTF8"))}, extra...)...)
+	}
+	entries := func(n int) []byte { return file(sub(), bytes.Repeat([]byte{0xAE, 0x80}, n-1)) }
+	encodings := func(n int) []byte { return file(sub(el(0x6D80, bytes.Repeat([]byte{0x62, 0x40, 0x80}, n)))) }
+	open := func(data []byte) error {
+		_, err := mkvsub.Open(bytes.NewReader(data), int64(len(data)), mkvsub.Options{})
+		return err
+	}
+	for name, data := range map[string][]byte{"512 track entries": entries(512), "8 encodings": encodings(8)} {
+		if err := open(data); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	for name, data := range map[string][]byte{
+		"513 track entries": entries(513), "a million track entries": entries(1 << 20),
+		"9 encodings": encodings(9), "a million encodings": encodings(1 << 20),
+	} {
+		if err := open(data); !errors.Is(err, mkvsub.ErrUnproven) {
+			t.Errorf("%s: %v, want ErrUnproven", name, err)
+		}
+	}
+}
+
 // A file cut off anywhere is read whole or not by the index; the index is at
 // its end here.
 func TestCutOff(t *testing.T) {

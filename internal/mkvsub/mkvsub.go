@@ -41,6 +41,8 @@ const (
 	maxTags        = 16 << 20
 	maxTopLevel    = 1000    // elements walked before the first Cluster
 	maxSeeks       = 64      // positions of the SeekHeads followed
+	maxTrackCount  = 512     // TrackEntry elements: an empty one is two bytes
+	maxEncodings   = 8       // content encodings of one track
 	maxSubtitles   = 200_000 // indexed blocks of one track
 	maxBlock       = 1 << 20 // one subtitle block, as stored and inflated
 	maxData        = 64 << 20
@@ -341,6 +343,9 @@ func (f *File) readTracks(b []byte) error {
 		if id != idTrackEntry {
 			return nil
 		}
+		if len(f.tracks) == maxTrackCount {
+			return unproven("more than %d tracks", maxTrackCount)
+		}
 		t := track{timeScale: 1}
 		if err := children(data, func(id uint32, data []byte) (err error) {
 			switch id {
@@ -362,6 +367,9 @@ func (f *File) readTracks(b []byte) error {
 				err = children(data, func(id uint32, data []byte) error {
 					if id != idContentEnc {
 						return nil
+					}
+					if len(t.encodings) == maxEncodings {
+						return unproven("more than %d content encodings", maxEncodings)
 					}
 					e, err := readEncoding(data)
 					t.encodings = append(t.encodings, e)
