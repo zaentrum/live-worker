@@ -265,6 +265,13 @@ func (w *worker) cuesByIndex(ctx context.Context, j *jobState, in *input, path s
 	if err != nil {
 		return nil, err
 	}
+	for _, b := range blocks {
+		// The libraries say when a block shows that lasts but has no time of
+		// its own (it lies before the start of time): after the one before it.
+		if !b.HasPTS && b.Duration > 0 {
+			return nil, unproven("a block before the start of time")
+		}
+	}
 	if from > 0 && len(blocks) > 0 {
 		if blocks, err = w.fromSeek(ctx, j, in, blocks, from); err != nil {
 			return nil, err
@@ -272,7 +279,9 @@ func (w *worker) cuesByIndex(ctx context.Context, j *jobState, in *input, path s
 	}
 	cues := make([]subtitle.Cue, 0, len(blocks))
 	for _, b := range blocks {
-		if !b.HasPTS {
+		// The libraries give no packet for an empty frame, so it does not end
+		// the cue before it either.
+		if !b.HasPTS || len(b.Data) == 0 {
 			continue
 		}
 		if c, ok := cueOf(codec, tb, in.origin, b.PTS, b.Duration, b.Data); ok {

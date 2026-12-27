@@ -284,6 +284,45 @@ func TestSubtitlesByIndexOfWrittenFiles(t *testing.T) {
 	}
 }
 
+// Blocks of odd shapes give the same document both ways: empty ones, and ones
+// before the start of time - where those have a duration, the libraries say
+// when they show, so the file is read through.
+func TestSubtitlesByIndexOfOddBlocks(t *testing.T) {
+	for name, c := range map[string]struct {
+		how    string
+		events []testmkv.Event
+	}{
+		"an empty block after a cue without a duration": {readByIndex,
+			[]testmkv.Event{{At: 1000, Text: "a"}, {At: 2000}, {At: 9000, Duration: 100, Text: "c"}}},
+		"an empty block with a duration": {readByIndex,
+			[]testmkv.Event{{At: 1000, Text: "a"}, {At: 2000, Duration: 500}, {At: 9000, Duration: 100, Text: "c"}}},
+		"a block before the start": {readByIndex,
+			[]testmkv.Event{{At: -200, Text: "early"}, {At: 6000, Duration: 100, Text: "b"}}},
+		"a block before the start with a duration": {readByDemux,
+			[]testmkv.Event{{At: -200, Duration: 1000, Text: "early"}, {At: 6000, Duration: 100, Text: "b"}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t)
+			s := testmkv.Spec{Seconds: 40, Tracks: []testmkv.Track{
+				{Codec: "S_TEXT/UTF8"}, {Codec: "S_TEXT/UTF8", Zlib: true}, {Codec: "S_TEXT/UTF8", Strip: []byte("- ")},
+			}}
+			for n, track := range s.Tracks {
+				for _, e := range c.events {
+					e.Track, e.Text = n, string(track.Strip)+e.Text
+					s.Events = append(s.Events, e)
+				}
+			}
+			data, _ := testmkv.Write(s)
+			p := f.write(t, "odd.mkv", data)
+			for stream := range 3 {
+				for _, start := range []float64{0, 3, 31, 33, 36, 39, 100} {
+					f.same(t, p, stream, start, c.how)
+				}
+			}
+		})
+	}
+}
+
 // A file whose index does not prove itself is read through, and no line of it
 // is lost.
 func TestSubtitlesWithoutAProvenIndex(t *testing.T) {
