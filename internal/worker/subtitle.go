@@ -16,7 +16,6 @@ import (
 	"github.com/zaentrum/live-worker/api"
 	"github.com/zaentrum/live-worker/internal/mkvsub"
 	"github.com/zaentrum/live-worker/internal/subtitle"
-	"github.com/zaentrum/live-worker/internal/worker/ffx"
 )
 
 // subtitleLookback is how far before the requested start reading begins: a
@@ -122,7 +121,7 @@ func (w *worker) runSubtitle(ctx context.Context, j *jobState, req api.SubtitleR
 		if err := in.fc.ReadFrame(pkt); err != nil {
 			// A file that ends early is at its end; a read that failed is no
 			// document.
-			if err := readFailure(j, in, err); err != nil {
+			if err := readFailure(j, err); err != nil {
 				return nil, 0, "", err
 			}
 			whole = true
@@ -177,16 +176,14 @@ func (in *input) everyPacket() {
 	}
 }
 
-// readFailure is what a read of in that ended with err failed of: nil at the
-// end of the file.
-func readFailure(j *jobState, in *input, err error) error {
-	if r := j.abortReason(); r != "" {
+// readFailure is what a read of the job's input that ended with err failed of:
+// nil at the end of the file, where a file that ends early is too.
+func readFailure(j *jobState, err error) error {
+	switch r := j.abortReason(); {
+	case r != "":
 		return errAborted{r}
-	}
-	if errors.Is(err, astiav.ErrEof) {
-		if err = ffx.IOError(in.fc); err == nil {
-			return nil
-		}
+	case errors.Is(err, astiav.ErrEof):
+		return nil
 	}
 	return srcErr("read: %v", err)
 }
@@ -323,7 +320,7 @@ func (w *worker) fromSeek(ctx context.Context, j *jobState, in *input, blocks []
 			return nil, err
 		}
 		if err := in.fc.ReadFrame(pkt); err != nil {
-			return nil, readFailure(j, in, err)
+			return nil, readFailure(j, err)
 		}
 		j.progress()
 		pos, ours := pkt.Pos(), pkt.StreamIndex() == in.stream.Index()

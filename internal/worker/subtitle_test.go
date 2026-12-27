@@ -232,6 +232,19 @@ func TestSubtitlesOfAReadThatFails(t *testing.T) {
 			t.Errorf("%s: its lines are kept", name)
 		}
 	}
+	// One read fails and the next ones do not: the demuxer goes on past what
+	// it lost and comes to the end of the file.
+	failed := false
+	f.ownBytes(t, data, func(offset int64) error {
+		if !failed && offset >= int64(len(data))/2 && offset < at.Cues {
+			failed = true
+			return astiav.ErrEio
+		}
+		return nil
+	})
+	if doc, how, err := f.read(t, p, 0, 0, false); err == nil || !failed {
+		t.Errorf("one failed read: %v, read by %q\n%s", err, how, doc)
+	}
 }
 
 // A file that ends early is not a failing read: the lines it has are served.
