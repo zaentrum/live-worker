@@ -19,8 +19,9 @@ flowchart LR
     O[Stream origin] -->|POST /v1/segment| S[Supervisor<br/>admission · retry · breaker · metrics]
     S -->|one job at a time,<br/>Unix socket| G0[worker gpu-0]
     S --> G1[worker gpu-1]
-    S --> C0[worker cpu-0<br/>audio · subtitles]
-    G0 & G1 & C0 -->|read| M[(media: originals,<br/>package renditions)]
+    S --> C0[worker cpu-0<br/>audio]
+    S --> T0[worker subtitle-0<br/>subtitles]
+    G0 & G1 & C0 & T0 -->|read| M[(media: originals,<br/>package renditions)]
 ```
 
 ## Layout
@@ -37,6 +38,8 @@ internal/worker/ffx/      small cgo calls for what the binding lacks
 internal/seg/             a package rendition's boundaries and edit list, read lazily
 internal/media/           rung geometry, encoder settings, the AAC grid, frame rates
 internal/subtitle/        text subtitle packets to WebVTT
+internal/mkvsub/          a Matroska file's subtitle track, read by the file's index
+internal/testmkv/         a test writer of small Matroska files
 internal/paths/           the media roots a source must lie under
 internal/config/          the environment
 internal/e2e/             the supervisor with real worker processes, through crashes
@@ -93,6 +96,19 @@ POST /v1/segment
   else 503 at once).
 - **deadlineMs** — for queueing, retries and the job together.
 
+**Subtitles** — `POST /v1/subtitle` answers one text stream of a file as
+WebVTT, from `startSec` (with what still shows from the 30 seconds before it).
+A Matroska file whose index proves that it names every block of the track is
+read by that index: its header, tracks, index and tags, then each block of the
+track, instead of the whole file. The proof is the statistics `mkvmerge` writes
+for each track (the number of its blocks and their bytes), of the same program
+and time as the file: the index has to lead to exactly that many blocks of the
+track, holding those bytes. Any other file (without statistics, as FFmpeg
+writes them; with a partial or damaged index) is read through, which takes as
+long as reading the file, and the other text tracks of it are kept from that
+read. `Live-Worker-Result`'s `path` says which way it was: `index`, `demux` or
+`kept`. The document is the same each way.
+
 The answer to a segment is the rung's **init followed by the fragment**: the
 first `Live-Worker-Init-Length` bytes are the init (ftyp+moov), the rest the
 fragment (styp+moof+mdat). Both come from one encoder, so they always fit; a
@@ -133,8 +149,9 @@ answered has had them.
    A success forgets the failures: a bad segment of a good title is
    remembered on its own, not taken out on the title.
 2. An identical job in flight is joined (`Live-Worker-Coalesced: true`).
-3. **Admission**: video runs in the `gpu` lane, audio and subtitles in the
-   `cpu` lane (each in the other when it has no slots). A slot is one worker
+3. **Admission**: video runs in the `gpu` lane, audio in the `cpu` lane (each
+   in the other when it has no slots), subtitles in the `subtitle` lane (with
+   the audio when it has none). A slot is one worker
    process running one job: one encode session on the GPU. A playhead job
    takes an idle slot or queues (at most `LIVE_WORKER_QUEUE`); a prefetch job
    takes one only when more than the reserve are idle.
@@ -161,7 +178,8 @@ All environment (defaults in parentheses):
 | `LIVE_WORKER_TOKEN` | (none) | bearer token `/v1/` requires |
 | `LIVE_WORKER_MEDIA_ROOTS` | (required) | colon-separated folders sources must lie under, mounted at the paths the stream origin uses |
 | `LIVE_WORKER_GPU_SLOTS` | `4` | GPU worker processes = encode sessions held; the pods sharing a GPU must stay within its session limit together |
-| `LIVE_WORKER_CPU_SLOTS` | `2` | CPU worker processes (audio, subtitles; video when there are no GPU slots) |
+| `LIVE_WORKER_CPU_SLOTS` | `2` | CPU worker processes (audio; video when there are no GPU slots; subtitles when there are no subtitle slots) |
+| `LIVE_WORKER_SUBTITLE_SLOTS` | `2` | worker processes for subtitle jobs only, so that a file being read through holds no slot a segment is waited for in; `0`: subtitles run in the CPU lane |
 | `LIVE_WORKER_HW` | `cuda` | the GPU slots' backend: `cuda`, `auto` (CUDA when a device opens, else the CPU), `none` |
 | `LIVE_WORKER_GPU_DEVICE` | (none) | the CUDA device |
 | `LIVE_WORKER_GPU_TONEMAP` | `auto` | HDR on CUDA: `auto` (all in GPU memory, then through system memory, then zscale on the CPU), `interop`, `roundtrip`, `cpu` |
@@ -170,6 +188,7 @@ All environment (defaults in parentheses):
 | `LIVE_WORKER_DEADLINE` | `12s` | a segment or init request's deadline when it names none |
 | `LIVE_WORKER_MAX_DEADLINE` | `120s` | the longest a request may ask for |
 | `LIVE_WORKER_SUBTITLE_DEADLINE` | `120s` | a subtitle request's default |
+| `LIVE_WORKER_SUBTITLE_MAX_DEADLINE` | `30m` | the longest a subtitle request may ask for when there are subtitle slots (without them: `LIVE_WORKER_MAX_DEADLINE`) |
 | `LIVE_WORKER_ATTEMPTS` | `3` | worker processes a job is tried on |
 | `LIVE_WORKER_ATTEMPT_TIMEOUT` | `8s` | one attempt of a segment or init job |
 | `LIVE_WORKER_HEDGE_AFTER` | `0` (off) | start a second attempt of a slow playhead job on an idle slot |
@@ -253,7 +272,7 @@ taskpolicy -b scripts/build-ffmpeg.sh $PREFIX    # FFmpeg 7.1.5 + x264 + zimg, s
 . scripts/env.sh $PREFIX
 go build -o bin/ ./cmd/...
 go test ./...                                    # the CPU path: libx264, swscale, zscale
-CGO_ENABLED=0 go test ./api/... ./client/... ./cmaf/... ./internal/supervisor/... ./internal/seg/...   # without FFmpeg
+CGO_ENABLED=0 go test ./api/... ./client/... ./cmaf/... ./internal/supervisor/... ./internal/seg/... ./internal/mkvsub/...   # without FFmpeg
 LIVE_WORKER_MEDIA_ROOTS=$PWD/testdata LIVE_WORKER_GPU_SLOTS=0 LIVE_WORKER_HW=none \
   LIVE_WORKER_SLOT_BIN=bin/live-worker-slot bin/live-worker
 ```
@@ -261,7 +280,8 @@ LIVE_WORKER_MEDIA_ROOTS=$PWD/testdata LIVE_WORKER_GPU_SLOTS=0 LIVE_WORKER_HW=non
 The supervisor's tests run it against fake worker processes (the test binary
 itself), so they need no FFmpeg; `internal/worker` and `internal/e2e` run the
 real worker on the CPU and are what CI runs against the image's FFmpeg build.
-`testdata/make.sh` remakes the test titles.
+`testdata/make.sh` remakes the test titles; `testdata/make-subs.sh` remakes
+`subs.mkv`, and needs `mkvmerge` too.
 
 ## Build the container
 
