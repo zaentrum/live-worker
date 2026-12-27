@@ -17,6 +17,9 @@ func TestDefaults(t *testing.T) {
 		s.Deadline != 12*time.Second || s.BreakerFailures != 3 || s.PrefetchReserve != 1 || s.HedgeAfter != 0 {
 		t.Errorf("defaults: %+v", s)
 	}
+	if s.SubtitleSlots != 2 || s.MaxDeadline != 2*time.Minute || s.SubtitleMaxDeadline != 30*time.Minute {
+		t.Errorf("subtitle defaults: %+v", s)
+	}
 	if len(s.MediaRoots) != 2 || s.MediaRoots[1] != "/library" {
 		t.Errorf("roots %v", s.MediaRoots)
 	}
@@ -32,6 +35,11 @@ func TestOverridesAndErrors(t *testing.T) {
 	}
 	if s := c.Supervisor; s.GPUSlots != 0 || s.CPUSlots != 3 || s.HedgeAfter != 2500*time.Millisecond || s.SlotMaxRSS != 3072<<20 {
 		t.Errorf("overrides: %+v", s)
+	}
+	c, err = Load(env(map[string]string{"LIVE_WORKER_MEDIA_ROOTS": "/m", "LIVE_WORKER_SUBTITLE_SLOTS": "0",
+		"LIVE_WORKER_SUBTITLE_MAX_DEADLINE": "1h"}))
+	if s := c.Supervisor; err != nil || s.SubtitleSlots != 0 || s.SubtitleMaxDeadline != time.Hour {
+		t.Errorf("subtitle overrides: %v %+v", err, s)
 	}
 	for name, m := range map[string]map[string]string{
 		"no roots":      {},

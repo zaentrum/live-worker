@@ -551,6 +551,69 @@ func TestStatusReadinessMetrics(t *testing.T) {
 	}
 }
 
+// With slots of their own, subtitle jobs hold no slot audio is waited for in,
+// and may be asked for as long as reading a file takes.
+func TestSubtitleLane(t *testing.T) {
+	h := start(t, 1, 1, func(c *Config) {
+		c.SubtitleSlots, c.MaxDeadline, c.SubtitleMaxDeadline = 1, 2*time.Second, 20*time.Second
+	})
+	ctx := context.Background()
+	done := make(chan error, 1)
+	go func() {
+		// Takes 3 s: past the longest any other request may ask for.
+		_, err := h.c.Subtitle(ctx, api.SubtitleRequest{Source: api.Source{Path: h.file(t, "slow.mkv")}, DeadlineMs: 15000})
+		done <- err
+	}()
+	waitState(t, h.s, stateBusy, 1)
+	audio := seg(h.file(t, "a.mkv"), 0)
+	audio.Track = api.TrackAudio
+	t0 := time.Now()
+	if _, err := h.c.Segment(ctx, audio); err != nil || time.Since(t0) > time.Second {
+		t.Errorf("audio beside a subtitle job: %v after %s", err, time.Since(t0))
+	}
+	if err := <-done; err != nil {
+		t.Errorf("a subtitle job of 3 s: %v", err)
+	}
+	if h.attempts("subtitle", "ok") != 1 || h.attempts("cpu", "ok") != 1 {
+		t.Errorf("subtitle %v, cpu %v", h.attempts("subtitle", "ok"), h.attempts("cpu", "ok"))
+	}
+	var st Status
+	if _, err := h.c.GetJSON(ctx, "/v1/status", &st); err != nil || len(st.Lanes) != 3 || st.Lanes[2].Name != "subtitle" || st.Lanes[2].Slots != 1 {
+		t.Errorf("status %v %+v", err, st.Lanes)
+	}
+	for _, c := range h.s.all {
+		if c.lane.name != laneSubtitle {
+			continue
+		}
+		args := strings.Join(c.args(), " ")
+		if !strings.Contains(args, "-hw none") || !strings.Contains(args, "-deadline 20s") {
+			t.Errorf("args %s", args)
+		}
+	}
+	// Video and audio are served without it.
+	h.s.mu.Lock()
+	for _, c := range h.s.sub.children {
+		c.state = stateDown
+	}
+	h.s.mu.Unlock()
+	if ok, why := h.s.Ready(); !ok {
+		t.Errorf("not ready without the subtitle slot: %s", why)
+	}
+}
+
+// Without them a subtitle job takes a CPU slot, no longer than any other job.
+func TestSubtitlesWithoutALane(t *testing.T) {
+	h := start(t, 1, 1, func(c *Config) { c.MaxDeadline, c.SubtitleMaxDeadline = time.Second, 20*time.Second })
+	_, err := h.c.Subtitle(context.Background(), api.SubtitleRequest{Source: api.Source{Path: h.file(t, "slow.mkv")}, DeadlineMs: 15000})
+	var e *client.Error
+	if !asError(err, &e) || e.Status != http.StatusGatewayTimeout {
+		t.Errorf("a subtitle job of 3 s with 1 s to take: %v", err)
+	}
+	if h.attempts("subtitle", "ok") != 0 || h.attempts("cpu", "deadline") != 1 {
+		t.Errorf("cpu %v", h.attempts("cpu", "deadline"))
+	}
+}
+
 func asError(err error, e **client.Error) bool {
 	x, ok := err.(*client.Error)
 	if ok {

@@ -54,9 +54,12 @@ type slotHealth struct {
 // args are the worker process's arguments.
 func (c *child) args() []string {
 	cfg := &c.s.cfg
-	hw, threads := cfg.HW, 0
-	if c.lane.name == laneCPU {
+	hw, threads, deadline := cfg.HW, 0, cfg.MaxDeadline
+	switch c.lane.name {
+	case laneCPU:
 		hw, threads = "none", cfg.CPUThreads
+	case laneSubtitle:
+		hw, threads, deadline = "none", cfg.CPUThreads, cfg.SubtitleMaxDeadline
 	}
 	pick := func(v int) int {
 		if v > 0 {
@@ -71,7 +74,7 @@ func (c *child) args() []string {
 		"-slots", "1",
 		"-queue", "2",
 		"-stall", cfg.Stall.String(),
-		"-deadline", cfg.MaxDeadline.String(),
+		"-deadline", deadline.String(),
 		"-decode-threads", strconv.Itoa(pick(cfg.DecodeThreads)),
 		"-encode-threads", strconv.Itoa(pick(cfg.EncodeThreads)),
 		"-filter-threads", strconv.Itoa(pick(cfg.FilterThreads)),

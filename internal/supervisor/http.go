@@ -106,23 +106,37 @@ func refusal(err error) *result {
 
 // deadline is a request's deadline: its own (at most the maximum), else the
 // default.
-func (s *Supervisor) deadline(ms int, def time.Duration) time.Time {
+func (s *Supervisor) deadline(ms int, def, most time.Duration) time.Time {
 	d := def
 	if ms > 0 {
 		d = time.Duration(ms) * time.Millisecond
 	}
-	return time.Now().Add(min(d, s.cfg.MaxDeadline))
+	return time.Now().Add(min(d, most))
+}
+
+// subtitleMax is the longest a subtitle job may take: a whole file's read in
+// a lane of its own, else as long as any job, since it holds a slot audio
+// waits for.
+func (s *Supervisor) subtitleMax() time.Duration {
+	if s.sub.size() > 0 {
+		return s.cfg.SubtitleMaxDeadline
+	}
+	return s.cfg.MaxDeadline
 }
 
 // laneFor is the lane a track's jobs run in: video on the GPU slots (on the
-// CPU ones when there are none), audio and subtitles on the CPU slots (on
-// the GPU ones when there are none).
+// CPU ones when there are none), audio on the CPU slots (on the GPU ones when
+// there are none), subtitles on their own slots (with the audio when there
+// are none).
 func (s *Supervisor) laneFor(track string) *lane {
 	if track == api.TrackVideo {
 		if s.gpu.size() > 0 {
 			return s.gpu
 		}
 		return s.cpu
+	}
+	if track == "subtitle" && s.sub.size() > 0 {
+		return s.sub
 	}
 	if s.cpu.size() > 0 {
 		return s.cpu
@@ -149,7 +163,7 @@ func (s *Supervisor) handleJob(rw http.ResponseWriter, r *http.Request, kind str
 		return
 	}
 	j := &job{kind: kind, path: "/v1/" + kind, track: req.Track, lane: s.laneFor(req.Track), source: req.Source.Key(),
-		key: req.Key(kind), priority: req.Priority, deadline: s.deadline(req.DeadlineMs, s.cfg.Deadline)}
+		key: req.Key(kind), priority: req.Priority, deadline: s.deadline(req.DeadlineMs, s.cfg.Deadline, s.cfg.MaxDeadline)}
 	j.body = func(remaining time.Duration) []byte {
 		q := req
 		q.DeadlineMs = max(1, int(remaining.Milliseconds()))
@@ -176,7 +190,7 @@ func (s *Supervisor) handleSubtitle(rw http.ResponseWriter, r *http.Request) {
 	}
 	j := &job{kind: api.KindSubtitle, path: "/v1/subtitle", track: "subtitle", lane: s.laneFor("subtitle"),
 		source: req.Source.Path, key: req.Key(), priority: api.PriorityPlayhead,
-		deadline: s.deadline(req.DeadlineMs, s.cfg.SubtitleDeadline)}
+		deadline: s.deadline(req.DeadlineMs, s.cfg.SubtitleDeadline, s.subtitleMax())}
 	j.body = func(remaining time.Duration) []byte {
 		q := req
 		q.DeadlineMs = max(1, int(remaining.Milliseconds()))
@@ -262,7 +276,12 @@ func (s *Supervisor) State() Status {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	st.Flights = len(s.flights)
-	for _, l := range []*lane{s.gpu, s.cpu} {
+	for _, l := range s.lanes() {
+		// The subtitle lane is listed only when there is one: a client asks
+		// for long subtitle jobs only then.
+		if l == s.sub && l.size() == 0 {
+			continue
+		}
 		ls := LaneStatus{Name: l.name, Slots: l.size(), Queued: len(l.waiters), Reserve: l.reserve}
 		for _, c := range l.children {
 			w := SlotStatus{ID: c.id, State: c.state.String(), Restarts: c.restarts, LastSource: c.lastSource}

@@ -36,9 +36,14 @@ type Config struct {
 
 	// GPUSlots worker processes encode video on the GPU, one job each at a
 	// time: the encode sessions this supervisor may hold. CPUSlots worker
-	// processes run audio and subtitle jobs (and video, when GPUSlots is 0).
+	// processes run audio jobs (and video, when GPUSlots is 0; and subtitle
+	// jobs, when SubtitleSlots is 0).
 	GPUSlots int
 	CPUSlots int
+	// SubtitleSlots worker processes run subtitle jobs and nothing else: a
+	// subtitle job may have to read its whole file, which takes minutes, and
+	// must not hold a slot a segment is waited for in.
+	SubtitleSlots int
 	// HW is the GPU slots' backend: cuda, auto (CUDA when a device opens,
 	// else the CPU) or none.
 	HW        string
@@ -56,8 +61,11 @@ type Config struct {
 	Deadline         time.Duration // a segment or init request's default
 	MaxDeadline      time.Duration
 	SubtitleDeadline time.Duration
-	Attempts         int
-	AttemptTimeout   time.Duration // one attempt of a segment or init job
+	// SubtitleMaxDeadline is the longest a subtitle request may ask for when
+	// there are SubtitleSlots (else MaxDeadline, as every request).
+	SubtitleMaxDeadline time.Duration
+	Attempts            int
+	AttemptTimeout      time.Duration // one attempt of a segment or init job
 	// HedgeAfter starts a second attempt of a playhead job on an idle slot
 	// when the first has not answered by then (0: never).
 	HedgeAfter time.Duration
@@ -122,6 +130,10 @@ func (c *Config) Defaults() {
 	if c.SubtitleDeadline <= 0 {
 		c.SubtitleDeadline = 120 * time.Second
 	}
+	if c.SubtitleMaxDeadline <= 0 {
+		c.SubtitleMaxDeadline = 30 * time.Minute
+	}
+	c.SubtitleMaxDeadline = max(c.SubtitleMaxDeadline, c.MaxDeadline)
 	if c.Attempts <= 0 {
 		c.Attempts = 3
 	}
@@ -171,11 +183,11 @@ func (c *Config) Check() error {
 	switch {
 	case len(c.MediaRoots) == 0:
 		return errors.New("no media roots")
-	case c.GPUSlots < 0 || c.CPUSlots < 0:
+	case c.GPUSlots < 0 || c.CPUSlots < 0 || c.SubtitleSlots < 0:
 		return errors.New("slots must not be negative")
 	case c.GPUSlots+c.CPUSlots == 0:
 		return errors.New("no slots")
-	case c.GPUSlots > 64 || c.CPUSlots > 64:
+	case c.GPUSlots > 64 || c.CPUSlots > 64 || c.SubtitleSlots > 64:
 		return errors.New("more than 64 slots in a lane")
 	}
 	switch c.HW {

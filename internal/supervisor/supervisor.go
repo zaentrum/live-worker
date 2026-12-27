@@ -14,8 +14,9 @@ import (
 
 // Lanes.
 const (
-	laneGPU = "gpu"
-	laneCPU = "cpu"
+	laneGPU      = "gpu"
+	laneCPU      = "cpu"
+	laneSubtitle = "subtitle"
 )
 
 // Supervisor owns the worker processes and answers the API for them.
@@ -28,6 +29,7 @@ type Supervisor struct {
 
 	mu       sync.Mutex // the lanes' children and queues, the flights
 	gpu, cpu *lane
+	sub      *lane // subtitle jobs only; no children without SubtitleSlots
 	all      []*child
 	flights  map[string]*flight
 	stopping bool
@@ -54,12 +56,11 @@ func New(cfg Config) (*Supervisor, error) {
 	})
 	s.gpu = &lane{name: laneGPU, s: s, maxQueue: cfg.Queue, reserve: min(cfg.PrefetchReserve, max(0, cfg.GPUSlots-1))}
 	s.cpu = &lane{name: laneCPU, s: s, maxQueue: cfg.Queue, reserve: min(cfg.PrefetchReserve, max(0, cfg.CPUSlots-1))}
-	for _, l := range []*lane{s.gpu, s.cpu} {
-		n := cfg.GPUSlots
-		if l == s.cpu {
-			n = cfg.CPUSlots
-		}
-		for i := 0; i < n; i++ {
+	// No prefetch job is a subtitle job: nothing to reserve.
+	s.sub = &lane{name: laneSubtitle, s: s, maxQueue: cfg.Queue}
+	slots := map[*lane]int{s.gpu: cfg.GPUSlots, s.cpu: cfg.CPUSlots, s.sub: cfg.SubtitleSlots}
+	for _, l := range s.lanes() {
+		for i := 0; i < slots[l]; i++ {
 			id := fmt.Sprintf("%s-%d", l.name, i)
 			c := &child{id: id, lane: l, s: s, sock: filepath.Join(cfg.SocketDir, id+".sock")}
 			l.children = append(l.children, c)
@@ -68,6 +69,9 @@ func New(cfg Config) (*Supervisor, error) {
 	}
 	return s, nil
 }
+
+// lanes are every lane, with or without slots.
+func (s *Supervisor) lanes() []*lane { return []*lane{s.gpu, s.cpu, s.sub} }
 
 // Start starts the worker processes (it does not wait for them: Ready says
 // when they are up).
@@ -88,8 +92,8 @@ func (s *Supervisor) Start() error {
 		defer s.wg.Done()
 		s.watch(s.ctx)
 	}()
-	log.Printf("supervisor: %d gpu and %d cpu slots (%s backend), media roots %v", s.cfg.GPUSlots, s.cfg.CPUSlots,
-		s.cfg.HW, s.roots.List())
+	log.Printf("supervisor: %d gpu, %d cpu and %d subtitle slots (%s backend), media roots %v", s.cfg.GPUSlots,
+		s.cfg.CPUSlots, s.cfg.SubtitleSlots, s.cfg.HW, s.roots.List())
 	return nil
 }
 
@@ -121,6 +125,7 @@ func (s *Supervisor) watch(ctx context.Context) {
 }
 
 // Ready says whether every lane that has slots has one up, and what is not.
+// The subtitle lane is not asked: video and audio do not depend on it.
 func (s *Supervisor) Ready() (bool, string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -170,7 +175,7 @@ func (s *Supervisor) isStopping() bool {
 func (s *Supervisor) Stop() {
 	s.mu.Lock()
 	s.stopping = true
-	for _, l := range []*lane{s.gpu, s.cpu} {
+	for _, l := range s.lanes() {
 		for _, w := range l.waiters {
 			close(w.ch)
 		}
