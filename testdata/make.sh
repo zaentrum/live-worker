@@ -9,6 +9,10 @@
 #   hdr10.mp4  6 s of 256x144 HEVC Main10, HDR10 (PQ, BT.2020), open GOPs
 #              of 1 s: the case where a segment's leading pictures belong to
 #              the segment before
+#   tone44.m4a 13 s of stereo AAC at 44.1 kHz: audio the worker resamples
+#
+# The tests of seeking audio write the Matroska files they need from these
+# (internal/worker/seekfile_test.go: interleaving, lacing, index).
 #
 # The tests cut the package renditions they need from these themselves
 # (internal/testpkg, as a packager cuts), so only the originals are kept.
@@ -72,4 +76,8 @@ rm -f subs.srt subs.ass
 	-x265-params "log-level=error:keyint=24:min-keyint=24:scenecut=0:open-gop=1:bframes=4:hdr10=1:repeat-headers=1:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1):max-cll=1000,400" \
 	-color_primaries bt2020 -color_trc smpte2084 -colorspace bt2020nc -tag:v hvc1 hdr10.mp4
 
-ls -l sdr.mp4 sdr.mkv hdr10.mp4
+"$FF" "${common[@]}" \
+	-f lavfi -i "aevalsrc=0.2*sin(2*PI*330*t)|0.2*sin(2*PI*495*t):c=stereo:s=44100:d=13" \
+	-c:a aac -b:a 64k tone44.m4a
+
+ls -l sdr.mp4 sdr.mkv hdr10.mp4 tone44.m4a

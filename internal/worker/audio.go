@@ -130,7 +130,11 @@ func (w *worker) runAudio(ctx context.Context, j *jobState, req api.Request, sp 
 	}()
 	a.timing.Open = since(a.t0)
 	t := time.Now()
-	if err := in.seek(max(0, from) + in.origin); err != nil {
+	// A file opened anew comes back as another input, which the deferred close
+	// then takes.
+	in, err = w.seekAudio(ctx, j, in, req.Source, req.Audio.Stream, max(0, from)+in.origin)
+	a.in = in
+	if err != nil {
 		return nil, err
 	}
 	a.timing.Seek = since(t)

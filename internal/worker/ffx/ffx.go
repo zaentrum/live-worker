@@ -65,6 +65,19 @@ static int ffx_frame_range(AVFrame *f) { return f->color_range; }
 static const char *ffx_version(void) { return av_version_info(); }
 static int ffx_copy_props(AVFrame *dst, const AVFrame *src) { return av_frame_copy_props(dst, src); }
 static int ffx_opt_set(void *obj, const char *k, const char *v) { return av_opt_set(obj, k, v, AV_OPT_SEARCH_CHILDREN); }
+static int ffx_index_at(AVStream *s, int64_t ts, int64_t *out) {
+	const AVIndexEntry *e = avformat_index_get_entry_from_timestamp(s, ts, AVSEEK_FLAG_BACKWARD);
+	if (!e) return 0;
+	*out = e->timestamp;
+	return 1;
+}
+static int ffx_index_ends(AVStream *s, int64_t *first, int64_t *last) {
+	int n = avformat_index_get_entries_count(s);
+	if (n <= 0) return 0;
+	*first = avformat_index_get_entry(s, 0)->timestamp;
+	*last = avformat_index_get_entry(s, n - 1)->timestamp;
+	return 1;
+}
 */
 import "C"
 
@@ -163,6 +176,22 @@ func DolbyVisionProfile(s *astiav.Stream) int {
 // StreamStartTime is AVStream.start_time (stream time base).
 func StreamStartTime(s *astiav.Stream) int64 {
 	return int64(C.ffx_stream_start((*C.AVStream)(ptr(s))))
+}
+
+// IndexAt is the timestamp (stream time base) of the demuxer's last index
+// entry of a stream at or before ts; false when it has none there.
+func IndexAt(s *astiav.Stream, ts int64) (int64, bool) {
+	var out C.int64_t
+	ok := C.ffx_index_at((*C.AVStream)(ptr(s)), C.int64_t(ts), &out) != 0
+	return int64(out), ok
+}
+
+// IndexEnds is the timestamps of a stream's first and last index entry;
+// false when it has none.
+func IndexEnds(s *astiav.Stream) (first, last int64, ok bool) {
+	var a, b C.int64_t
+	ok = C.ffx_index_ends((*C.AVStream)(ptr(s)), &a, &b) != 0
+	return int64(a), int64(b), ok
 }
 
 // SetEncoderHWFramesFromSink gives the encoder the hardware frames context

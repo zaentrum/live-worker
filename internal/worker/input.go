@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
 	"sync"
 	"time"
@@ -54,6 +55,14 @@ type input struct {
 	origin float64
 	// duration is the source's length in seconds (0: unknown).
 	duration float64
+	// held are the packets a seek read ahead, which the job reads before the
+	// demuxer's next one; heldErr is the error that ended that reading.
+	held    []*astiav.Packet
+	heldErr error
+	// indexed: the demuxer was made to read the file's index. listed says, per
+	// audio stream, whether that index holds the stream.
+	indexed bool
+	listed  map[int]bool
 }
 
 // timelineOf is what a job needs to write on its source rendition's own
@@ -70,6 +79,7 @@ func timelineOf(r *seg.Rendition, timescale uint32) (shift int64, edits []cmaf.E
 }
 
 func (in *input) close() {
+	in.drop()
 	if in.fc != nil {
 		in.fc.CloseInput()
 		in.fc.Free()
@@ -199,21 +209,30 @@ func (w *worker) openInput(j *jobState, src api.Source, kind astiav.MediaType, s
 		j.watch(in.ii)
 	} else {
 		var err error
-		if in, err = w.openURL(j, "file:"+src.Path, true); err != nil {
+		if in, err = w.openFile(j, src.Path); err != nil {
 			return nil, err
-		}
-		in.key = key
-		if st := in.fc.StartTime(); st != astiav.NoPtsValue {
-			in.origin = float64(st) / 1e6
-		}
-		if d := in.fc.Duration(); d > 0 && d != astiav.NoPtsValue {
-			in.duration = float64(d) / 1e6
 		}
 	}
 	in.rateNum, in.rateDen = frameRateHint(src)
 	if err := in.pick(kind, stream); err != nil {
 		w.inputs.put(in)
 		return nil, err
+	}
+	return in, nil
+}
+
+// openFile opens a media file as a pooled input.
+func (w *worker) openFile(j *jobState, path string) (*input, error) {
+	in, err := w.openURL(j, "file:"+path, true)
+	if err != nil {
+		return nil, err
+	}
+	in.key = path
+	if st := in.fc.StartTime(); st != astiav.NoPtsValue {
+		in.origin = float64(st) / 1e6
+	}
+	if d := in.fc.Duration(); d > 0 && d != astiav.NoPtsValue {
+		in.duration = float64(d) / 1e6
 	}
 	return in, nil
 }
@@ -268,6 +287,7 @@ func shortURL(u string) string {
 // pick selects the job's stream: the first video stream (not a cover
 // picture), or the n-th audio or subtitle stream.
 func (in *input) pick(kind astiav.MediaType, n int) error {
+	in.drop()
 	in.stream = nil
 	for _, s := range in.fc.Streams() {
 		s.SetDiscard(astiav.DiscardAll)
@@ -313,6 +333,228 @@ func (in *input) seek(at float64) error {
 		return srcErr("seek to %.3f s: %v", at, err)
 	}
 	return nil
+}
+
+// Audio of a Matroska file. The file's index (Cues) usually lists the
+// picture's track only, and for a track without entries the demuxer reads the
+// file from its start up to the wanted place. seekAudio then goes by the
+// picture's index to a place a little before the audio wanted and reads on,
+// keeping of the audio only what a read starting at that audio would get.
+
+const (
+	// indexReach is how far before a place an index entry may lie and still
+	// count as the index reaching it, in seconds.
+	indexReach = 60.0
+	// listedTail: an index holds an audio stream when its last entry is
+	// within this of the picture's last one, in seconds.
+	listedTail = 30.0
+)
+
+// pictureMargins is how long before the audio wanted the picture is sought, in
+// seconds, one try after the other: audio may lie before the picture of the
+// same moment in the file.
+var pictureMargins = []float64{2, 8, 32, 128}
+
+// seekByTrackOnly: tests only. Audio is sought on its own track, as if the
+// index held it: the reading the other ways are compared with.
+var seekByTrackOnly bool
+
+// seekAudio positions an audio input for a job that needs the audio from from
+// (seconds, the file's origin included). It returns the input to read: in, or
+// the same file opened anew (in is then closed).
+func (w *worker) seekAudio(ctx context.Context, j *jobState, in *input, src api.Source, stream int, from float64) (*input, error) {
+	if seekByTrackOnly || in.window || from <= in.origin || !strings.Contains(in.fc.InputFormat().Name(), "matroska") {
+		return in, in.seek(from)
+	}
+	audio, picture := in.stream, in.picture()
+	if picture != nil {
+		in.loadIndex(picture)
+	} else {
+		in.loadIndex(audio)
+	}
+	switch {
+	case picture == nil || !reaches(picture, from):
+		if !reaches(audio, from) {
+			log.Printf("job %s: audio: no index for %.0f s, the file is read from its start", j.id, from-in.origin)
+		}
+		return in, in.seek(from)
+	case in.holds(audio, picture):
+		return in, in.seek(from)
+	}
+	for _, margin := range pictureMargins {
+		found, atStart, err := in.seekByPicture(ctx, j, picture, from, margin)
+		if err != nil || found {
+			return in, err
+		}
+		if atStart {
+			break
+		}
+	}
+	// No audio before the place where the picture's index led: read from the
+	// start, on a fresh demuxer (the tries left its index of the audio with
+	// holes, which a seek on the audio's track would go by). A demuxer just
+	// opened is at the start, so nothing is sought: a seek on the track fails
+	// where the audio starts past from and past the probed start.
+	log.Printf("job %s: audio: none before %.0f s by the picture's index, the file is read from its start", j.id, from-in.origin)
+	fresh, err := w.openFile(j, src.Path)
+	if err != nil {
+		return in, err
+	}
+	if err := fresh.pick(astiav.MediaTypeAudio, stream); err != nil {
+		j.unwatch(fresh.ii)
+		fresh.close()
+		return in, err
+	}
+	fresh.rateNum, fresh.rateDen = in.rateNum, in.rateDen
+	j.unwatch(in.ii)
+	in.close()
+	_, err = fresh.holdFrom(ctx, j, from)
+	return fresh, err
+}
+
+// picture is the video stream a job would read (not a cover picture), or nil.
+func (in *input) picture() *astiav.Stream {
+	for _, s := range in.fc.Streams() {
+		if s.CodecParameters().MediaType() == astiav.MediaTypeVideo && !s.DispositionFlags().Has(astiav.DispositionFlagAttachedPic) {
+			return s
+		}
+	}
+	return nil
+}
+
+// seekStream is a backward seek on any of the input's streams. The stream is
+// read while seeking: where the index ends the demuxer looks for the next
+// keyframe itself, and only finds one on a stream it does not discard.
+func (in *input) seekStream(s *astiav.Stream, ts int64) error {
+	was := s.Discard()
+	s.SetDiscard(astiav.DiscardDefault)
+	defer s.SetDiscard(was)
+	return in.fc.SeekFrame(s.Index(), ts, astiav.NewSeekFlags(astiav.SeekFlagBackward))
+}
+
+// loadIndex has the demuxer read the file's index, once: a Matroska file's
+// Cues behind its media are read by the first seek. A seek that fails leaves
+// no index, which the caller sees.
+func (in *input) loadIndex(s *astiav.Stream) {
+	if in.indexed {
+		return
+	}
+	in.indexed = true
+	_ = in.seekStream(s, toTB(in.origin, s.TimeBase()))
+}
+
+// reaches says whether the stream's index has an entry at or shortly before at
+// (seconds).
+func reaches(s *astiav.Stream, at float64) bool {
+	ts, ok := ffx.IndexAt(s, toTB(at, s.TimeBase()))
+	return ok && at-float64(ts)*s.TimeBase().Float64() <= indexReach
+}
+
+// holds says whether the file's index lists the audio stream. It is decided
+// the first time, when the only audio entries are the index's own and those of
+// the probed start.
+func (in *input) holds(audio, picture *astiav.Stream) bool {
+	v, ok := in.listed[audio.Index()]
+	if ok {
+		return v
+	}
+	_, a, aok := ffx.IndexEnds(audio)
+	_, p, pok := ffx.IndexEnds(picture)
+	v = aok && pok && float64(a)*audio.TimeBase().Float64() >= float64(p)*picture.TimeBase().Float64()-listedTail
+	if in.listed == nil {
+		in.listed = map[int]bool{}
+	}
+	in.listed[audio.Index()] = v
+	return v
+}
+
+// seekByPicture seeks the picture's track to margin seconds before from and
+// reads the audio on from there. found is false when the first audio read is
+// already past from, or there is none: then what a read needs may lie further
+// back in the file. atStart says the seek was to the picture's first entry.
+func (in *input) seekByPicture(ctx context.Context, j *jobState, picture *astiav.Stream, from, margin float64) (found, atStart bool, err error) {
+	in.drop()
+	ts := toTB(from-margin, picture.TimeBase())
+	if first, _, ok := ffx.IndexEnds(picture); ok && ts <= first {
+		ts, atStart = first, true
+	}
+	if err := in.seekStream(picture, ts); err != nil {
+		if r := j.abortReason(); r != "" {
+			return false, atStart, errAborted{r}
+		}
+		return false, atStart, nil
+	}
+	found, err = in.holdFrom(ctx, j, from)
+	return found, atStart, err
+}
+
+// holdFrom reads audio up to the first block after from and holds what a read
+// has to start with: the last block at or before from (all its frames), then
+// the one after it. A seek on the audio's own track starts at the same block,
+// so the decoder and the filters get the same packets either way. found is
+// false when there was no block at or before from: then only the first one
+// after it is held, if there is one.
+func (in *input) holdFrom(ctx context.Context, j *jobState, from float64) (bool, error) {
+	limit := toTB(from, in.stream.TimeBase())
+	pkt := astiav.AllocPacket()
+	defer pkt.Free()
+	found := false
+	block := int64(-1) // the file position of the block being read
+	for {
+		if err := j.check(ctx); err != nil {
+			return false, err
+		}
+		if err := in.fc.ReadFrame(pkt); err != nil {
+			if r := j.abortReason(); r != "" {
+				return false, errAborted{r}
+			}
+			in.heldErr = err
+			return found, nil
+		}
+		if pkt.StreamIndex() != in.stream.Index() {
+			pkt.Unref()
+			continue
+		}
+		j.progress()
+		next := pkt.Pos() < 0 || pkt.Pos() != block // a block's first frame
+		block = pkt.Pos()
+		ts := pkt.Pts()
+		if ts == astiav.NoPtsValue {
+			ts = pkt.Dts()
+		}
+		past := next && ts != astiav.NoPtsValue && ts > limit
+		if next && !past {
+			in.drop()
+			found = true
+		}
+		in.held = append(in.held, pkt.Clone())
+		pkt.Unref()
+		if past {
+			return found, nil
+		}
+	}
+}
+
+// readFrame is the next packet of the input: those a seek held first.
+func (in *input) readFrame(pkt *astiav.Packet) error {
+	if len(in.held) > 0 {
+		pkt.MoveRef(in.held[0])
+		in.held[0].Free()
+		in.held = in.held[1:]
+		return nil
+	}
+	if in.heldErr != nil {
+		return in.heldErr
+	}
+	return in.fc.ReadFrame(pkt)
+}
+
+// drop frees what a seek held.
+func (in *input) drop() {
+	for _, p := range in.held {
+		p.Free()
+	}
+	in.held, in.heldErr = nil, nil
 }
 
 // decoder is an opened decoder, kept between jobs.
@@ -533,7 +775,7 @@ func (w *worker) decodeLoop(ctx context.Context, j *jobState, in *input, d *deco
 		if err := j.check(ctx); err != nil {
 			return false, err
 		}
-		rerr := in.fc.ReadFrame(pkt)
+		rerr := in.readFrame(pkt)
 		if rerr != nil && !errors.Is(rerr, astiav.ErrEof) {
 			if r := j.abortReason(); r != "" {
 				return false, errAborted{r}
