@@ -363,8 +363,11 @@ var seekByTrackOnly bool
 // (seconds, the file's origin included). It returns the input to read: in, or
 // the same file opened anew (in is then closed).
 func (w *worker) seekAudio(ctx context.Context, j *jobState, in *input, src api.Source, stream int, from float64) (*input, error) {
-	if seekByTrackOnly || in.window || from <= in.origin || !strings.Contains(in.fc.InputFormat().Name(), "matroska") {
+	if seekByTrackOnly || in.window || !strings.Contains(in.fc.InputFormat().Name(), "matroska") {
 		return in, in.seek(from)
+	}
+	if from <= in.origin {
+		return w.seekTrack(ctx, j, in, src, stream, from)
 	}
 	audio, picture := in.stream, in.picture()
 	if picture != nil {
@@ -378,9 +381,9 @@ func (w *worker) seekAudio(ctx context.Context, j *jobState, in *input, src api.
 		if !reaches(audio, from) {
 			log.Printf("job %s: audio: no index for %.0f s, the file is read from its start", j.id, from-in.origin)
 		}
-		return in, in.seek(from)
+		return w.seekTrack(ctx, j, in, src, stream, from)
 	case in.holds(audio, picture):
-		return in, in.seek(from)
+		return w.seekTrack(ctx, j, in, src, stream, from)
 	}
 	for _, margin := range pictureMargins {
 		found, atStart, err := in.seekByPicture(ctx, j, picture, from, margin)
@@ -391,12 +394,48 @@ func (w *worker) seekAudio(ctx context.Context, j *jobState, in *input, src api.
 			break
 		}
 	}
-	// No audio before the place where the picture's index led: read from the
-	// start, on a fresh demuxer (the tries left its index of the audio with
-	// holes, which a seek on the audio's track would go by). A demuxer just
-	// opened is at the start, so nothing is sought: a seek on the track fails
-	// where the audio starts past from and past the probed start.
+	// No audio before the place where the picture's index led.
 	log.Printf("job %s: audio: none before %.0f s by the picture's index, the file is read from its start", j.id, from-in.origin)
+	fresh, err := w.reopen(j, in, src, stream)
+	if err != nil {
+		return fresh, err
+	}
+	return w.readStart(ctx, j, fresh, from)
+}
+
+// seekTrack positions the input by a seek on the audio's own track. A track
+// that starts past from and past the probed start of the file has nothing to
+// seek by: the file is then read from its start, and the time before the
+// audio is silence.
+func (w *worker) seekTrack(ctx context.Context, j *jobState, in *input, src api.Source, stream int, from float64) (*input, error) {
+	if _, _, met := ffx.IndexEnds(in.stream); !met && from <= in.origin {
+		if in.reused {
+			fresh, err := w.reopen(j, in, src, stream)
+			if err != nil {
+				return fresh, err
+			}
+			in = fresh
+		}
+		return w.readStart(ctx, j, in, from)
+	}
+	err := in.seek(from)
+	if err == nil {
+		return in, nil
+	}
+	if r := j.abortReason(); r != "" {
+		return in, errAborted{r}
+	}
+	log.Printf("job %s: audio: %v, the file is read from its start", j.id, err)
+	fresh, err := w.reopen(j, in, src, stream)
+	if err != nil {
+		return fresh, err
+	}
+	return w.readStart(ctx, j, fresh, from)
+}
+
+// reopen opens the file anew for the audio stream, in place of in, which is
+// closed. On an error in is returned, still open.
+func (w *worker) reopen(j *jobState, in *input, src api.Source, stream int) (*input, error) {
 	fresh, err := w.openFile(j, src.Path)
 	if err != nil {
 		return in, err
@@ -409,8 +448,21 @@ func (w *worker) seekAudio(ctx context.Context, j *jobState, in *input, src api.
 	fresh.rateNum, fresh.rateDen = in.rateNum, in.rateDen
 	j.unwatch(in.ii)
 	in.close()
-	_, err = fresh.holdFrom(ctx, j, from)
-	return fresh, err
+	j.progress()
+	return fresh, nil
+}
+
+// readStart reads the audio up to from on a demuxer just opened: it is at the
+// file's start, so nothing is sought. A track that holds no audio at all is an
+// error, not silence.
+func (w *worker) readStart(ctx context.Context, j *jobState, in *input, from float64) (*input, error) {
+	if _, err := in.holdFrom(ctx, j, from); err != nil {
+		return in, err
+	}
+	if len(in.held) == 0 {
+		return in, srcErr("read to %.3f s: no audio of the track: %v", from, in.heldErr)
+	}
+	return in, nil
 }
 
 // picture is the video stream a job would read (not a cover picture), or nil.

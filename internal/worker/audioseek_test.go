@@ -152,11 +152,9 @@ func TestAudioSeekSamples(t *testing.T) {
 		// most is the most the segment near the end may read, as a share of
 		// the file (0: not looked at).
 		most float64
-		// none: places where reading by the track fails, and so does this.
-		none []float64
 		// silent: places before the audio starts, where reading by the
-		// track on a fresh worker fails too, but not on one that has read
-		// further into the file; this gives that one's silence.
+		// track on a fresh worker fails, but not on one that has read further
+		// into the file; this gives that one's silence.
 		silent []float64
 	}{
 		{name: "index of the picture", spec: with(ac3), most: 0.15},
@@ -177,10 +175,14 @@ func TestAudioSeekSamples(t *testing.T) {
 		{name: "no index", spec: edit(with(ac3), func(s *seekSpec) { s.noIndex = true }), fromStart: true},
 		{name: "no picture", spec: edit(with(seekTrack{clip: "sdr.mp4", listed: true}), func(s *seekSpec) { s.picture = false }), most: 0.3},
 		{name: "no picture, no index", spec: edit(with(ac3), func(s *seekSpec) { s.picture, s.noIndex = false, true }), fromStart: true},
-		// Audio that starts past the probed start of the file. The first
-		// segment fails, as before: it is sought on the track.
+		// Audio that starts past the probed start of the file: silence up to
+		// there, the first segment included.
+		{name: "audio starts at 30 s", spec: with(seekTrack{clip: "sdr.mp4", from: 30}), silent: []float64{0, 6}},
+		{name: "audio starts at 60 s, listed", spec: with(seekTrack{clip: "sdr.mp4", from: 60, listed: true}), silent: []float64{0, 6}},
 		{name: "audio starts late", spec: with(seekTrack{clip: "sdr.mp4", from: 110}), fromStart: true,
-			none: []float64{0}, silent: []float64{6, 96, 102}},
+			silent: []float64{0, 6, 96, 102}},
+		{name: "audio starts late, no index", spec: edit(with(seekTrack{clip: "sdr.mp4", from: 110}), func(s *seekSpec) { s.noIndex = true }),
+			fromStart: true, silent: []float64{0, 6, 96, 102}},
 		{name: "audio ends early", spec: with(seekTrack{clip: "sdr.mp4", to: 100})},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -204,7 +206,7 @@ func TestAudioSeekSamples(t *testing.T) {
 				if !bytes.Equal(got, want) {
 					t.Errorf("segment at %v s differs from the one read on the audio's track (%d and %d bytes)", at, len(got), len(want))
 				}
-				if failed(got) != slices.Contains(c.none, at) {
+				if failed(got) {
 					t.Errorf("segment at %v s: %.200s", at, got)
 				}
 				said = said || (at >= 96 && strings.Contains(logged, "from its start"))
@@ -216,6 +218,19 @@ func TestAudioSeekSamples(t *testing.T) {
 				t.Errorf("the log says the file is read from its start: %v, want %v", said, c.fromStart)
 			}
 		})
+	}
+}
+
+// A track that holds no audio at all is not silence: every segment of it fails.
+func TestAudioSeekOfATrackWithoutSound(t *testing.T) {
+	dir := t.TempDir()
+	path := writeSeekFile(t, dir, "f", seekSpec{seconds: 120, picture: true, padding: 1000,
+		audio: []seekTrack{{clip: "sdr.mp4", from: 1000}}})
+	r := newSeekRig(t, dir)
+	for _, at := range []float64{0, 96, 0} {
+		if got := r.audioAt(path, 0, at, 120); !failed(got) {
+			t.Errorf("segment at %v s: %d bytes, want an error", at, len(got))
+		}
 	}
 }
 
