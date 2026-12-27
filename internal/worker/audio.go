@@ -338,11 +338,16 @@ func (a *audioJob) place(s, n, next int64) error {
 	d := s - next
 	switch {
 	case d > 64:
-		if err := a.silence(d); err != nil {
+		// Only as far as the segment goes: audio that starts an hour in
+		// would otherwise be an hour of silence in memory.
+		if err := a.silence(min(d, a.feedTo-next)); err != nil {
 			return err
 		}
 		if next > a.pos {
 			a.gaps++
+		}
+		if s >= a.feedTo {
+			return nil // the frame lies past the segment
 		}
 	case d < -64:
 		if -d >= n {
@@ -366,6 +371,9 @@ func (a *audioJob) place(s, n, next int64) error {
 // silence writes n samples of silence into the fifo.
 func (a *audioJob) silence(n int64) error {
 	for n > 0 {
+		if err := a.j.check(a.ctx); err != nil {
+			return err
+		}
 		k := min(n, media.AudioFrame)
 		f := astiav.AllocFrame()
 		f.SetNbSamples(int(k))
