@@ -27,6 +27,9 @@ func main() {
 	if err != nil {
 		log.Fatalf("config: %v", err)
 	}
+	if cfg.Supervisor.Volumes, err = config.Volumes(os.LookupEnv); err != nil {
+		log.Fatalf("config: %v", err)
+	}
 	s, err := supervisor.New(cfg.Supervisor)
 	if err != nil {
 		log.Fatalf("supervisor: %v", err)

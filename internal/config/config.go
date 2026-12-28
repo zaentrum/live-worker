@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/zaentrum/live-worker/internal/names"
 	"github.com/zaentrum/live-worker/internal/paths"
 	"github.com/zaentrum/live-worker/internal/supervisor"
 )
@@ -66,6 +67,21 @@ func Load(getenv func(string) string) (Config, error) {
 		return c, err
 	}
 	return c, nil
+}
+
+// Volumes is the mount table MEDIA_VOLUMES names, read through lookup
+// (os.LookupEnv), and the default table without it. A table that cannot be
+// held, an empty value among them, is refused: nothing of it is trimmed.
+func Volumes(lookup func(string) (string, bool)) (names.Table, error) {
+	value, set := lookup("MEDIA_VOLUMES")
+	if !set {
+		return names.DefaultTable(), nil
+	}
+	t, err := names.ParseTable(value)
+	if err != nil {
+		return names.Table{}, fmt.Errorf("MEDIA_VOLUMES=%q: %w", value, err)
+	}
+	return t, nil
 }
 
 type reader struct {

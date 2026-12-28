@@ -22,6 +22,8 @@ import (
 	"path/filepath"
 	"sync/atomic"
 	"time"
+
+	"github.com/zaentrum/live-worker/internal/names"
 )
 
 var socketDirs atomic.Int64
@@ -33,6 +35,9 @@ type Config struct {
 	Token string
 	// MediaRoots are the folders sources may be read from.
 	MediaRoots []string
+	// Volumes is the mount table (MEDIA_VOLUMES): where each volume of a
+	// file's name is mounted here; without one, the default table.
+	Volumes names.Table
 	// RootsLook is how often the roots that were not there are looked for.
 	RootsLook time.Duration
 
@@ -115,6 +120,9 @@ func (c *Config) Defaults() {
 	}
 	if c.SlotBin == "" {
 		c.SlotBin = "live-worker-slot"
+	}
+	if len(c.Volumes.Places()) == 0 {
+		c.Volumes = names.DefaultTable()
 	}
 	if c.SocketDir == "" {
 		// Short: a Unix socket's path is limited to about a hundred bytes.
