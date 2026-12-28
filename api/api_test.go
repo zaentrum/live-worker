@@ -117,12 +117,13 @@ func TestStatus(t *testing.T) {
 		ClassSource: http.StatusUnprocessableEntity, ClassCircuit: http.StatusUnprocessableEntity,
 		ClassBusy: http.StatusServiceUnavailable, ClassDeadline: http.StatusGatewayTimeout,
 		ClassBad: http.StatusBadRequest, ClassInternal: http.StatusBadGateway,
+		ClassStorage: http.StatusServiceUnavailable,
 	} {
 		if got := Status(class); got != want {
 			t.Errorf("Status(%s) = %d, want %d", class, got, want)
 		}
 	}
-	if Retryable(ClassSource) || Retryable(ClassCircuit) || !Retryable(ClassBusy) || !Retryable(ClassInternal) {
+	if Retryable(ClassSource) || Retryable(ClassCircuit) || Retryable(ClassStorage) || !Retryable(ClassBusy) || !Retryable(ClassInternal) {
 		t.Error("retryable classes")
 	}
 }

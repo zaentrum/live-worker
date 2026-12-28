@@ -96,6 +96,10 @@ const (
 	// ClassBusy: no encode slot before the deadline, or a prefetch job with
 	// no slot to spare: 503, retry later.
 	ClassBusy = "busy"
+	// ClassStorage: the media root of the source is not there or does not
+	// answer. Nothing is said about the source: 503, not tried on another
+	// worker process.
+	ClassStorage = "storage-away"
 	// ClassDeadline: the job ran out of time (or stalled past it): 504.
 	ClassDeadline = "deadline"
 	// ClassBad: the request is malformed or names a path outside the
@@ -131,7 +135,7 @@ func Status(class string) int {
 	switch class {
 	case ClassSource, ClassCircuit:
 		return http.StatusUnprocessableEntity
-	case ClassBusy:
+	case ClassBusy, ClassStorage:
 		return http.StatusServiceUnavailable
 	case ClassDeadline:
 		return http.StatusGatewayTimeout
