@@ -77,6 +77,9 @@ type Config struct {
 	// KillGrace is how long a worker process has to let go of a job the
 	// supervisor gave up on before it is killed.
 	KillGrace time.Duration
+	// KillWait is how long a killed process is waited for before it is left
+	// behind and another takes its place.
+	KillWait time.Duration
 	// SlotMaxRSS kills a worker process whose resident set is above it, as
 	// the kernel's OOM killer would at a cgroup limit (0: no limit).
 	SlotMaxRSS int64
@@ -150,6 +153,9 @@ func (c *Config) Defaults() {
 	}
 	if c.KillGrace <= 0 {
 		c.KillGrace = 3 * time.Second
+	}
+	if c.KillWait <= 0 {
+		c.KillWait = 10 * time.Second
 	}
 	if c.BreakerFailures <= 0 {
 		c.BreakerFailures = 3

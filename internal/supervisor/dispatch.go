@@ -334,12 +334,17 @@ func (s *Supervisor) settle(j *job, a *attempt, fctx context.Context) outcome {
 		return o
 	case a.ctx.Err() != nil:
 		s.mu.Lock()
-		if c.state == stateBusy {
+		// The slot may have a new process by now, in the place of one that did
+		// not end: its job is not this one.
+		same := c.exited == a.exited
+		if same && c.state == stateBusy {
 			c.state = stateDraining
 			s.gauges(l)
 		}
 		s.mu.Unlock()
-		go c.drain()
+		if same {
+			go c.drain()
+		}
 		if fctx.Err() != nil {
 			outcomeLabel("deadline")
 			return outcome{class: api.ClassDeadline, errBody: api.ErrorBody{Class: api.ClassDeadline, Error: "deadline passed"}}

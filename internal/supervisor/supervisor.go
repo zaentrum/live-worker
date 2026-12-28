@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/zaentrum/live-worker/internal/paths"
@@ -33,6 +34,9 @@ type Supervisor struct {
 	all      []*child
 	flights  map[string]*flight
 	stopping bool
+	stuck    int // processes left behind that have not ended yet
+	// signal signals a worker process (a test stands in one that does not end).
+	signal func(*os.Process, syscall.Signal)
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -53,7 +57,7 @@ func New(cfg Config) (*Supervisor, error) {
 		return nil, err
 	}
 	s := &Supervisor{cfg: cfg, roots: roots, metrics: newMetrics(), memory: newMemory(cfg.BreakerCooldown),
-		flights: map[string]*flight{}}
+		flights: map[string]*flight{}, signal: signalProcess}
 	s.breaker = newBreaker(cfg.BreakerFailures, cfg.BreakerWindow, cfg.BreakerCooldown, func(to string) {
 		s.metrics.breaker.WithLabelValues(to).Inc()
 	})
@@ -194,6 +198,13 @@ func (s *Supervisor) WaitReady(ctx context.Context) error {
 		case <-time.After(20 * time.Millisecond):
 		}
 	}
+}
+
+// leftBehind is how many processes did not end when killed and still have not.
+func (s *Supervisor) leftBehind() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.stuck
 }
 
 func (s *Supervisor) isStopping() bool {

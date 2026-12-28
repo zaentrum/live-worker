@@ -31,7 +31,8 @@ type child struct {
 	pid        int
 	proc       *os.Process
 	cl         *client.Client
-	exited     chan struct{}
+	exited     chan struct{} // closed when the process ended, or was left behind
+	leave      func()        // leaves the process behind, when its kill did not end it
 	killWhy    string
 	restarts   int
 	upSince    time.Time
@@ -103,6 +104,12 @@ func (c *child) run(ctx context.Context) {
 	s := c.s
 	fails := 0
 	for ctx.Err() == nil && !s.isStopping() {
+		// A new process takes the place of one left behind while there are no
+		// more of those than slots; beyond that the slot waits for one to end.
+		if s.leftBehind() > len(s.all) {
+			sleepCtx(ctx, 100*time.Millisecond)
+			continue
+		}
 		err := c.start(ctx)
 		if err != nil {
 			fails++
@@ -180,13 +187,33 @@ func (c *child) start(ctx context.Context) error {
 		return err
 	}
 	exited := make(chan struct{})
+	ended, left := false, false // under s.mu
 	go func() {
 		_ = cmd.Wait()
-		close(exited)
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		ended = true
+		if left {
+			s.stuck--
+		} else {
+			close(exited)
+		}
 	}()
+	// A process stuck in the kernel, on a storage that does not answer, is not
+	// ended by a kill: its slot is not waited for any longer.
+	leave := func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if !ended {
+			left = true
+			s.stuck++
+			log.Printf("supervisor: %s (pid %d) did not end %s after it was killed: left behind", c.id, cmd.Process.Pid, s.cfg.KillWait)
+			close(exited)
+		}
+	}
 	cl := client.NewUnix(c.sock)
 	s.mu.Lock()
-	c.proc, c.pid, c.exited, c.cl, c.killWhy = cmd.Process, cmd.Process.Pid, exited, cl, ""
+	c.proc, c.pid, c.exited, c.leave, c.cl, c.killWhy = cmd.Process, cmd.Process.Pid, exited, leave, cl, ""
 	s.mu.Unlock()
 	deadline := time.Now().Add(s.cfg.StartTimeout)
 	for {
@@ -238,7 +265,7 @@ func (c *child) start(ctx context.Context) error {
 func (c *child) kill(why string) {
 	s := c.s
 	s.mu.Lock()
-	p, pid := c.proc, c.pid
+	p, pid, leave, signal := c.proc, c.pid, c.leave, s.signal
 	if p == nil || c.killWhy != "" {
 		s.mu.Unlock()
 		return
@@ -246,8 +273,17 @@ func (c *child) kill(why string) {
 	c.killWhy = why
 	s.mu.Unlock()
 	log.Printf("supervisor: killing %s (pid %d): %s", c.id, pid, why)
-	_ = syscall.Kill(-pid, syscall.SIGKILL)
-	_ = p.Kill()
+	signal(p, syscall.SIGKILL)
+	time.AfterFunc(s.cfg.KillWait, leave)
+}
+
+// signalProcess sends a worker process sig; a kill takes its process group
+// too.
+func signalProcess(p *os.Process, sig syscall.Signal) {
+	if sig == syscall.SIGKILL {
+		_ = syscall.Kill(-p.Pid, sig)
+	}
+	_ = p.Signal(sig)
 }
 
 // terminate asks the worker process to stop (SIGTERM), and kills it after
@@ -255,12 +291,12 @@ func (c *child) kill(why string) {
 func (c *child) terminate(grace time.Duration) {
 	s := c.s
 	s.mu.Lock()
-	p, exited := c.proc, c.exited
+	p, exited, signal := c.proc, c.exited, s.signal
 	s.mu.Unlock()
 	if p == nil {
 		return
 	}
-	_ = p.Signal(syscall.SIGTERM)
+	signal(p, syscall.SIGTERM)
 	select {
 	case <-exited:
 	case <-time.After(grace):

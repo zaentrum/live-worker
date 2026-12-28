@@ -41,11 +41,15 @@ func (s *Supervisor) Handler() http.Handler {
 	})
 	mux.HandleFunc("GET /readyz", func(rw http.ResponseWriter, _ *http.Request) {
 		ok, why := s.Ready()
+		status, body := http.StatusOK, map[string]any{"ready": ok}
 		if !ok {
-			writeJSON(rw, http.StatusServiceUnavailable, map[string]any{"ready": false, "reason": why})
-			return
+			status, body["reason"] = http.StatusServiceUnavailable, why
 		}
-		writeJSON(rw, http.StatusOK, map[string]any{"ready": true})
+		// Processes that did not end when killed, their slots given up.
+		if n := s.leftBehind(); n > 0 {
+			body["stuck"] = n
+		}
+		writeJSON(rw, status, body)
 	})
 	mux.Handle("GET /metrics", promhttp.HandlerFor(s.metrics.reg, promhttp.HandlerOpts{}))
 	return mux
