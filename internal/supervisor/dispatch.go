@@ -126,8 +126,9 @@ func (s *Supervisor) lead(f *flight, j *job) *result {
 	r := s.run(f.ctx, j)
 	// The job ran to its own end, however long the storage took: slow is not
 	// away. Only when it failed is its root asked, once, whether it answers. A
-	// refusal for want of a slot says nothing about the source.
-	if r.class != "" && r.class != api.ClassBusy && s.roots.Away(j.source) {
+	// refusal for want of a slot says nothing about the source, and a job
+	// nobody waits for any more has nobody to tell.
+	if r.class != "" && r.class != api.ClassBusy && !errors.Is(f.ctx.Err(), context.Canceled) && s.roots.Away(j.source) {
 		away := storageAway()
 		away.attempts = r.attempts
 		r = away

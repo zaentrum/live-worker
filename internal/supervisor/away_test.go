@@ -161,6 +161,31 @@ func TestSeveralRootsAreAskedBeforeAJobAndAfterAFailedOne(t *testing.T) {
 	}
 }
 
+// A job whose caller left fails for nobody: its root is not asked, and the next
+// to want the same segment waits for no such question.
+func TestAJobNobodyWaitsForAsksNothing(t *testing.T) {
+	h := twoRoots(t, t.TempDir())
+	film := h.file(t, "stuck.mkv")
+	n := calls(h.s)
+	ctx, cancel := context.WithCancel(context.Background())
+	gone := make(chan struct{})
+	go func() {
+		defer close(gone)
+		_, _ = h.c.Segment(ctx, seg(film, 0))
+	}()
+	waitState(t, h.s, stateBusy, 1)
+	cancel()
+	<-gone
+	for end := time.Now().Add(5 * time.Second); h.s.State().Flights > 0; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("the job does not end")
+		}
+	}
+	if got := n.Load(); got != 3 {
+		t.Errorf("%d calls on the storage, want the 3 of the check before the job", got)
+	}
+}
+
 // With one root the job's time begins when the check is over, however long it
 // took; with several the check is part of it.
 func TestTheCheckAndTheDeadline(t *testing.T) {
