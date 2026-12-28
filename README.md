@@ -41,6 +41,7 @@ internal/subtitle/        text subtitle packets to WebVTT
 internal/mkvsub/          a Matroska file's subtitle track, read by the file's index
 internal/testmkv/         a test writer of small Matroska files
 internal/paths/           the media roots a source must lie under
+internal/names/           a file's name to a path here, a copy of zaentrum/schemas files/v1
 internal/config/          the environment
 internal/e2e/             the supervisor with real worker processes, through crashes
 internal/testpkg/         a test packager (cuts an MP4 into a rendition)
@@ -75,8 +76,9 @@ POST /v1/segment
 ```
 
 - **source** — `path`, a media file (an original), or `rendition`, a package
-  rendition's media playlist, whose segments are read as one input. Either
-  must be a regular file under one of `LIVE_WORKER_MEDIA_ROOTS`. `frameRate`
+  rendition's media playlist, whose segments are read as one input. Either is a
+  full path or a file's name (below) and must be a regular file under one of
+  `LIVE_WORKER_MEDIA_ROOTS`. `frameRate`
   (optional, a manifest's) is the title's rate, which goes into every SPS.
 - **track** — `video` (with `video`: the frame and its bitrate; `width` 0
   keeps the aspect ratio) or `audio` (with `audio`: `stream`, the n-th audio
@@ -124,6 +126,26 @@ A package rendition's fragments are written on its own (raw) timeline and the
 init carries its edit list, so a player reads a live rung exactly as it reads
 the package, whether it applies edit lists or not.
 
+### File names
+
+A source may be given by the file's name, its volume and the path from the
+volume's top (`media:/movies/…`), as the specification says
+([How a file is named](https://github.com/zaentrum/zaentrum/blob/main/spec/catalog/library.md#how-a-file-is-named)).
+`GET /v1/status` says `"fileNames": 1`: a caller sends names to a worker that
+says so, and full paths to one that says nothing, as a field it does not know
+is refused and a name is no full path to it.
+
+The worker makes a name a path by its own mount table, `MEDIA_VOLUMES`
+(`media=/var/lib/katalog,fast=/var/lib/katalog-volumes/fast`; without it
+`media` at `/var/lib/katalog` and every other volume at
+`/var/lib/katalog-volumes/<name>`). It does not start with a table it cannot
+hold. The path is then held to what a full path is held to, links and
+`LIVE_WORKER_MEDIA_ROOTS` included. A volume that is not mounted here, or whose
+folder is not there, is `storage-away`, and the log names it. `/v1/status` says
+of a source what the request said, its name or its full path (`lastSource`,
+`openCircuits`). The rule's code is `internal/names`, a copy of `files/v1` of
+zaentrum/schemas.
+
 ### Errors
 
 A failure answers `api.ErrorBody` as JSON (`error`, `class`, `scope`,
@@ -136,7 +158,7 @@ A failure answers `api.ErrorBody` as JSON (`error`, `class`, `scope`,
 | 422 | `source` | the source cannot make it (unreadable, undecodable, ends early); `scope` `source` or `segment` | do not retry; remembered for `LIVE_WORKER_BREAKER_COOLDOWN` |
 | 422 | `circuit` | the source failed `LIVE_WORKER_BREAKER_FAILURES` times lately | do not retry before `Retry-After` |
 | 503 | `busy` | no slot before the deadline, the queue is full, no slot to spare for a prefetch, or too many calls of a media root at once | retry after `Retry-After` |
-| 503 | `storage-away` | the media root of the source is not there, or does not answer | say that the title cannot be played now |
+| 503 | `storage-away` | the media root of the source is not there, or does not answer; or the volume of a file's name is not mounted | say that the title cannot be played now |
 | 504 | `deadline` | the deadline passed | |
 | 502 | `internal` | every worker process tried failed (crashed, killed, an error of its own) | |
 
@@ -205,7 +227,8 @@ All environment (defaults in parentheses):
 |---|---|---|
 | `LIVE_WORKER_LISTEN` | `:8090` | the HTTP address |
 | `LIVE_WORKER_TOKEN` | (none) | bearer token `/v1/` requires |
-| `LIVE_WORKER_MEDIA_ROOTS` | (required) | colon-separated folders sources must lie under, mounted at the paths the stream origin uses |
+| `LIVE_WORKER_MEDIA_ROOTS` | (required) | colon-separated folders sources must lie under; a source given by a full path is mounted here at the path the stream origin uses |
+| `MEDIA_VOLUMES` | `media` at `/var/lib/katalog`, others at `/var/lib/katalog-volumes/<name>` | where each volume of a file's name is mounted here (File names) |
 | `LIVE_WORKER_GPU_SLOTS` | `4` | GPU worker processes = encode sessions held; the pods sharing a GPU must stay within its session limit together |
 | `LIVE_WORKER_CPU_SLOTS` | `2` | CPU worker processes (audio; video when there are no GPU slots; subtitles when there are no subtitle slots) |
 | `LIVE_WORKER_SUBTITLE_SLOTS` | `2` | worker processes for subtitle jobs only, so that a file being read through holds no slot a segment is waited for in; `0`: subtitles run in the CPU lane |
