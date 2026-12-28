@@ -37,14 +37,19 @@ type fixture struct {
 	w       *worker
 }
 
-func newFixture(t *testing.T) *fixture {
+// newFixture is a worker over the test data and a folder of its own, or over
+// the roots given.
+func newFixture(t *testing.T, roots ...string) *fixture {
 	t.Helper()
 	td, err := testpkg.Testdata()
 	if err != nil {
 		t.Fatal(err)
 	}
 	tmp := t.TempDir()
-	w, err := newWorker(Config{ID: "test", HW: "none", Roots: []string{td, tmp}, Stall: 5 * time.Second,
+	if len(roots) == 0 {
+		roots = []string{td, tmp}
+	}
+	w, err := newWorker(Config{ID: "test", HW: "none", Roots: roots, Stall: 5 * time.Second,
 		Deadline: 60 * time.Second, EncodeThreads: 2, DecodeThreads: 2})
 	if err != nil {
 		t.Fatal(err)

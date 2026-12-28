@@ -1,6 +1,7 @@
 package paths
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -64,11 +65,23 @@ func folder(t *testing.T) (dir, file string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	file = filepath.Join(dir, "a.mkv")
-	if err := os.WriteFile(file, []byte("x"), 0o644); err != nil {
+	return dir, write(t, filepath.Join(dir, "a.mkv"))
+}
+
+func write(t *testing.T, path string) string {
+	t.Helper()
+	if err := os.WriteFile(path, []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	return dir, file
+	return path
+}
+
+func link(t *testing.T, to, name string) string {
+	t.Helper()
+	if err := os.Symlink(to, name); err != nil {
+		t.Fatal(err)
+	}
+	return name
 }
 
 // soon runs f and fails the test unless it returns in time.
@@ -92,43 +105,143 @@ func named(t *testing.T, roots ...string) *Roots {
 	return r
 }
 
+// looked is named, with every root looked for.
+func looked(t *testing.T, roots ...string) *Roots {
+	t.Helper()
+	r := named(t, roots...)
+	if err := r.Look(); err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+func check(r *Roots, p string) (string, error) { return r.Check(context.Background(), p) }
+
+// opens counts the files r's checks open, in n.
+func opens(r *Roots, n *atomic.Int32) {
+	r.open = func(p string) (*os.File, error) {
+		n.Add(1)
+		return os.Open(p)
+	}
+}
+
+// One root is asked as ever: it has to be there at the start, a check is a
+// name resolved and a stat, nothing is opened, no call has a limit or a place
+// to wait for, and no file of it is ever called away.
+func TestOneRootIsAskedAsEver(t *testing.T) {
+	media, film := folder(t)
+	if _, err := New([]string{filepath.Join(media, "later")}); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a root that is not there: %v", err)
+	}
+	if _, err := New([]string{film}); err == nil || !strings.Contains(err.Error(), "is no folder") {
+		t.Errorf("a root that is a file: %v", err)
+	}
+	r := named(t, media)
+	var calls, opened atomic.Int32
+	opens(r, &opened)
+	r.SetBefore(func(string) { calls.Add(1) })
+	if got, err := check(r, film); err != nil || got != film {
+		t.Fatalf("%q %v", got, err)
+	}
+	if n := calls.Load(); n != 2 || opened.Load() != 0 {
+		t.Errorf("a check: %d calls and %d opens, want 2 and 0", n, opened.Load())
+	}
+	// Calls far slower than the limit, more at once than the places of a root.
+	r.SetLimit(10 * time.Millisecond)
+	r.SetBefore(func(string) { time.Sleep(50 * time.Millisecond) })
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	var wg sync.WaitGroup
+	for range 3 * mostHeld {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if got, err := r.Check(ctx, film); err != nil || got != film {
+				t.Errorf("slow: %q %v", got, err)
+			}
+		}()
+	}
+	wg.Wait()
+	r.SetBefore(func(string) { calls.Add(1) })
+	calls.Store(0)
+	if r.Away(film) || calls.Load() != 0 {
+		t.Errorf("asked whether it is away: %d calls", calls.Load())
+	}
+	if err := os.RemoveAll(media); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := check(r, film); !errors.Is(err, os.ErrNotExist) || errors.Is(err, ErrAway) {
+		t.Errorf("gone: %v, want missing", err)
+	}
+}
+
+// With several roots a check also opens the file: a stat can be answered from
+// what the client keeps while the server is away.
+func TestACheckOfSeveralRootsOpensTheFile(t *testing.T) {
+	media, film := folder(t)
+	other, _ := folder(t)
+	r := looked(t, media, other)
+	var calls, opened atomic.Int32
+	opens(r, &opened)
+	r.SetBefore(func(string) { calls.Add(1) })
+	if got, err := check(r, film); err != nil || got != film {
+		t.Fatalf("%q %v", got, err)
+	}
+	if calls.Load() != 3 || opened.Load() != 1 {
+		t.Errorf("a check: %d calls and %d opens, want 3 and 1", calls.Load(), opened.Load())
+	}
+}
+
+func TestAnOpenThatHangsIsGivenUp(t *testing.T) {
+	media, film := folder(t)
+	other, _ := folder(t)
+	r := looked(t, media, other)
+	r.SetLimit(100 * time.Millisecond)
+	held := make(chan struct{})
+	t.Cleanup(func() { close(held) })
+	r.open = func(p string) (*os.File, error) {
+		<-held
+		return os.Open(p)
+	}
+	soon(t, "the check", func() {
+		if _, err := check(r, film); !errors.Is(err, ErrAway) {
+			t.Errorf("an open that hangs: %v", err)
+		}
+	})
+}
+
 // A root that is not there is started without: its files are away, another
 // root's are read, and it is found once it is there.
 func TestARootThatIsNotThereIsFoundWhenItComes(t *testing.T) {
 	media, film := folder(t)
 	base, _ := folder(t)
 	missing := filepath.Join(base, "later")
-	r := named(t, media, missing)
-	if err := r.Look(); err != nil {
-		t.Fatal(err)
-	}
+	r := looked(t, media, missing)
 	if got := r.Missing(); len(got) != 1 || got[0] != missing {
 		t.Fatalf("missing %q", got)
 	}
-	if got, err := r.Check(film); err != nil || got != film {
+	if got, err := check(r, film); err != nil || got != film {
 		t.Errorf("the other root: %q %v", got, err)
 	}
 	later := filepath.Join(missing, "b.mkv")
-	if _, err := r.Check(later); !errors.Is(err, ErrAway) || errors.Is(err, os.ErrNotExist) {
+	if _, err := check(r, later); !errors.Is(err, ErrAway) || errors.Is(err, os.ErrNotExist) {
 		t.Errorf("a file of the missing root: %v, want away", err)
 	}
 	if err := os.Mkdir(missing, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(later, []byte("x"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	write(t, later)
 	if err := r.Look(); err != nil || len(r.Missing()) != 0 {
 		t.Fatalf("looked again: %v, missing %q", err, r.Missing())
 	}
-	if got, err := r.Check(later); err != nil || got != later {
+	if got, err := check(r, later); err != nil || got != later {
 		t.Errorf("after it came: %q %v", got, err)
 	}
 	// And it goes away again: its files are not called missing.
 	if err := os.RemoveAll(missing); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := r.Check(later); !errors.Is(err, ErrAway) {
+	if _, err := check(r, later); !errors.Is(err, ErrAway) {
 		t.Errorf("gone again: %v, want away", err)
 	}
 }
@@ -143,7 +256,7 @@ func TestAnEmptyOrOtherRootIsThere(t *testing.T) {
 	}
 	r := named(t, media, empty, other)
 	for _, root := range []string{empty, other} {
-		if _, err := r.Check(filepath.Join(root, "a.mkv")); !errors.Is(err, os.ErrNotExist) || errors.Is(err, ErrAway) {
+		if _, err := check(r, filepath.Join(root, "a.mkv")); !errors.Is(err, os.ErrNotExist) || errors.Is(err, ErrAway) {
 			t.Errorf("%s: %v, want missing", root, err)
 		}
 	}
@@ -154,45 +267,39 @@ func TestAnEmptyOrOtherRootIsThere(t *testing.T) {
 func TestAHungRootIsGivenUpAndComesBack(t *testing.T) {
 	media, film := folder(t)
 	far, away := folder(t)
-	r := named(t, media, far)
-	if err := r.Look(); err != nil {
-		t.Fatal(err)
-	}
+	r := looked(t, media, far)
 	m := standIn(t, r, 100*time.Millisecond)
 	m.hang(far)
 	var wg sync.WaitGroup
-	for range 3 * mostHeld {
+	for range mostHeld {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if _, err := r.Check(away); !errors.Is(err, ErrAway) {
+			if _, err := check(r, away); !errors.Is(err, ErrAway) {
 				t.Errorf("hung: %v", err)
 			}
 		}()
 	}
 	soon(t, "the other root", func() {
-		if got, err := r.Check(film); err != nil || got != film {
+		if got, err := check(r, film); err != nil || got != film {
 			t.Errorf("the other root: %q %v", got, err)
 		}
 	})
 	soon(t, "the calls", wg.Wait)
-	if n := m.calls.Load(); n != mostHeld {
-		t.Errorf("%d calls on the hung root, want %d", n, mostHeld)
-	}
 	// With all of them out, the next is refused at once, asking nothing.
 	r.SetLimit(time.Minute)
 	soon(t, "one more", func() {
-		if _, err := r.Check(away); !errors.Is(err, ErrAway) {
+		if _, err := check(r, away); !errors.Is(err, ErrAway) {
 			t.Errorf("one more: %v", err)
 		}
 	})
 	if n := m.calls.Load(); n != mostHeld {
-		t.Errorf("%d calls after one more", n)
+		t.Errorf("%d calls on the hung root, want %d", n, mostHeld)
 	}
 	r.SetLimit(100 * time.Millisecond)
 	m.answer()
 	for end := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
-		got, err := r.Check(away)
+		got, err := check(r, away)
 		if err == nil && got == away {
 			break
 		}
@@ -202,129 +309,266 @@ func TestAHungRootIsGivenUpAndComesBack(t *testing.T) {
 	}
 }
 
+// A root whose calls all answer within the limit is never away, however many
+// wait for one of its places: the limit of a call begins when it has one.
+func TestWaitingForAPlaceIsNoPartOfTheLimit(t *testing.T) {
+	media, film := folder(t)
+	other, _ := folder(t)
+	r := looked(t, media, other)
+	const limit = time.Second
+	r.SetLimit(limit)
+	r.SetBefore(func(string) { time.Sleep(limit * 2 / 15) }) // three calls a check: 0.4 of the limit
+	var wg sync.WaitGroup
+	for range 3 * mostHeld {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := check(r, film); err != nil {
+				t.Errorf("slow: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+// One who gets no place in time is told so, which says nothing about the root:
+// within the limit, or the request's own time.
+func TestNoPlaceInTimeIsBusyNotAway(t *testing.T) {
+	media, _ := folder(t)
+	far, away := folder(t)
+	r := looked(t, media, far)
+	m := standIn(t, r, time.Minute)
+	m.hang(far)
+	var wg sync.WaitGroup
+	for range mostHeld {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = check(r, away)
+		}()
+	}
+	for end := time.Now().Add(5 * time.Second); m.calls.Load() < mostHeld; time.Sleep(time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("the places were not taken")
+		}
+	}
+	busy := func(what string, ctx context.Context) {
+		soon(t, what, func() {
+			if _, err := r.Check(ctx, away); !errors.Is(err, ErrBusy) || errors.Is(err, ErrAway) {
+				t.Errorf("%s: %v, want busy", what, err)
+			}
+		})
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	busy("within the request's time", ctx)
+	r.SetLimit(50 * time.Millisecond)
+	busy("within the limit", context.Background())
+	m.answer()
+	wg.Wait()
+}
+
+// The second look at a root, for a file it does not have, waits for a place as
+// every call does, and getting none is no proof either.
+func TestAMissingFileOfABusyRootIsNotAway(t *testing.T) {
+	media, _ := folder(t)
+	far, _ := folder(t)
+	r := looked(t, media, far)
+	r.SetLimit(100 * time.Millisecond)
+	o := r.owner(filepath.Join(far, "b.mkv"))
+	var once sync.Once
+	r.SetBefore(func(string) {
+		// The other places are taken during the first call, and its own the
+		// moment it is free.
+		once.Do(func() {
+			for range mostHeld {
+				go func() { o.slots <- struct{}{} }()
+			}
+			for len(o.slots) < mostHeld {
+				time.Sleep(time.Millisecond)
+			}
+			time.Sleep(10 * time.Millisecond)
+		})
+	})
+	if _, err := check(r, filepath.Join(far, "b.mkv")); !errors.Is(err, ErrBusy) || errors.Is(err, ErrAway) {
+		t.Errorf("%v, want busy", err)
+	}
+}
+
+// A check waits no longer than its request: the call it leaves is counted
+// against the root all the same once it is past the limit.
+func TestACheckEndsWithItsRequest(t *testing.T) {
+	media, _ := folder(t)
+	far, away := folder(t)
+	r := looked(t, media, far)
+	m := standIn(t, r, 200*time.Millisecond)
+	m.hang(far)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	var wg sync.WaitGroup
+	for range mostHeld {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := r.Check(ctx, away); !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrAway) {
+				t.Errorf("%v", err)
+			}
+		}()
+	}
+	soon(t, "the checks", wg.Wait)
+	time.Sleep(300 * time.Millisecond)
+	r.SetLimit(time.Minute)
+	soon(t, "one more", func() {
+		if _, err := check(r, away); !errors.Is(err, ErrAway) {
+			t.Errorf("one more: %v", err)
+		}
+	})
+
+	// The same for the look at a root that was never there.
+	r = named(t, media, far)
+	m = standIn(t, r, time.Minute)
+	m.hang(far)
+	ctx, cancel = context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	soon(t, "the look", func() {
+		if _, err := r.Check(ctx, away); !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrAway) {
+			t.Errorf("a root not looked for: %v", err)
+		}
+	})
+}
+
 // A root that hangs when the roots are first looked for does not hold up the
-// look past the limit, is asked once, and is found when it answers.
+// look past the limit and is asked once. That look out, its files are answered
+// at once, and nobody else's wait for it. It is found when it answers.
 func TestARootThatHangsAtTheStartIsFoundWhenItAnswers(t *testing.T) {
 	media, film := folder(t)
 	far, away := folder(t)
+	_, outside := folder(t)
 	r := named(t, media, far)
-	m := standIn(t, r, 100*time.Millisecond)
+	const limit = time.Second
+	m := standIn(t, r, limit)
 	m.hang(far)
 	soon(t, "the look", func() {
 		if err := r.Look(); err != nil {
 			t.Error(err)
 		}
 	})
-	soon(t, "files", func() {
-		if _, err := r.Check(film); err != nil {
-			t.Errorf("the other root: %v", err)
+	t0 := time.Now()
+	for range 3 {
+		if _, err := check(r, away); !errors.Is(err, ErrAway) {
+			t.Errorf("hung: %v", err)
 		}
-		for range 3 {
-			if _, err := r.Check(away); !errors.Is(err, ErrAway) {
-				t.Errorf("hung: %v", err)
-			}
-		}
-	})
+	}
+	if _, err := check(r, film); err != nil {
+		t.Errorf("the other root: %v", err)
+	}
+	if _, err := check(r, outside); !errors.Is(err, ErrOutside) {
+		t.Errorf("a path under no root: %v", err)
+	}
+	if d := time.Since(t0); d > limit/2 {
+		t.Errorf("answered after %v", d)
+	}
 	if n := m.calls.Load(); n != 1 {
 		t.Errorf("%d looks out, want one", n)
 	}
 	m.answer()
 	soon(t, "found", func() {
-		if got, err := r.Check(away); err != nil || got != away {
-			t.Errorf("after it answered: %q %v", got, err)
+		for {
+			if got, err := check(r, away); err == nil && got == away {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
 		}
 	})
 }
 
-// With one root that answers, a check is one call of the storage, and a job
-// that ends at once is not watched with any.
-func TestOneRootIsAskedOnceForACheck(t *testing.T) {
+// Nothing outside the roots is opened on the way to refusing it.
+func TestNothingOutsideTheRootsIsOpened(t *testing.T) {
+	media, _ := folder(t)
+	other, _ := folder(t)
+	_, outside := folder(t)
+	out := link(t, outside, filepath.Join(media, "link.mkv"))
+	var opened atomic.Int32
+	for _, r := range []*Roots{named(t, media), looked(t, media, other)} {
+		opens(r, &opened)
+		for _, p := range []string{out, outside, os.Args[0]} {
+			if _, err := check(r, p); !errors.Is(err, ErrOutside) {
+				t.Errorf("%s: %v", p, err)
+			}
+		}
+	}
+	if n := opened.Load(); n != 0 {
+		t.Errorf("%d opens", n)
+	}
+}
+
+// A link from one root into another is read, also by a process that has not
+// looked for the other yet.
+func TestALinkIntoARootNotLookedForYet(t *testing.T) {
+	a, _ := folder(t)
+	b, film := folder(t)
+	in := link(t, film, filepath.Join(a, "link.mkv"))
+	soon(t, "the check", func() {
+		if got, err := check(named(t, a, b), in); err != nil || got != film {
+			t.Errorf("%q %v", got, err)
+		}
+	})
+	// Also into a root configured by a link, by its resolved name.
+	base, _ := folder(t)
+	if got, err := check(named(t, a, link(t, b, filepath.Join(base, "b"))), film); err != nil || got != film {
+		t.Errorf("by the resolved name: %q %v", got, err)
+	}
+}
+
+// A file belongs to the longest root it lies under, by the root's configured
+// name or its resolved one.
+func TestTheLongestRootOwnsAFile(t *testing.T) {
 	media, film := folder(t)
-	r := named(t, media)
-	if err := r.Look(); err != nil {
+	inner := filepath.Join(media, "later")
+	r := looked(t, media, inner)
+	if _, err := check(r, filepath.Join(inner, "a.mkv")); !errors.Is(err, ErrAway) {
+		t.Errorf("a file of the inner root, which is not there: %v, want away", err)
+	}
+	if _, err := check(r, film); err != nil {
+		t.Errorf("the outer root: %v", err)
+	}
+
+	real, resolved := folder(t)
+	base, _ := folder(t)
+	r = looked(t, media, link(t, real, filepath.Join(base, "far")))
+	if err := os.RemoveAll(real); err != nil {
 		t.Fatal(err)
 	}
-	var calls atomic.Int32
-	r.SetBefore(func(string) { calls.Add(1) })
-	for range 3 {
-		if got, err := r.Check(film); err != nil || got != film {
-			t.Fatalf("%q %v", got, err)
-		}
-	}
-	done, returned := make(chan struct{}), make(chan struct{})
-	go func() {
-		defer close(returned)
-		r.Guard(done, film, func() { t.Error("given up") })
-	}()
-	time.Sleep(50 * time.Millisecond)
-	close(done)
-	<-returned
-	if n := calls.Load(); n != 3 {
-		t.Errorf("%d calls of the storage for 3 checks", n)
+	if _, err := check(r, resolved); !errors.Is(err, ErrAway) {
+		t.Errorf("by the resolved name of a root that is gone: %v, want away", err)
 	}
 }
 
-// A stat can be answered from what the client keeps while the server is away:
-// Check opens the file too, and gives up on an open that hangs.
-func TestCheckOpensTheFile(t *testing.T) {
-	media, film := folder(t)
-	r := named(t, media)
-	r.SetLimit(100 * time.Millisecond)
-	held, returned := make(chan struct{}), make(chan struct{})
-	var opened atomic.Bool
-	was := openFile
-	openFile = func(p string) (*os.File, error) {
-		opened.Store(true)
-		defer close(returned)
-		<-held
-		return was(p)
+// A root is away when it does not answer, not when a file of it went.
+func TestAway(t *testing.T) {
+	media, _ := folder(t)
+	far, film := folder(t)
+	r := looked(t, media, far)
+	m := standIn(t, r, 100*time.Millisecond)
+	if r.Away(film) {
+		t.Error("a root that answers")
 	}
-	t.Cleanup(func() {
-		close(held)
-		if opened.Load() {
-			<-returned
-		}
-		openFile = was
-	})
-	soon(t, "the check", func() {
-		if _, err := r.Check(film); !errors.Is(err, ErrAway) {
-			t.Errorf("an open that hangs: %v", err)
-		}
-	})
+	if err := os.Rename(film, film+".old"); err != nil {
+		t.Fatal(err)
+	}
+	if r.Away(film) {
+		t.Error("a file renamed")
+	}
+	m.hang(far)
+	if !r.Away(film) {
+		t.Error("a root that hangs")
+	}
 }
 
 // A root that is a file is a mistake of the configuration.
 func TestARootThatIsNoFolderIsAnError(t *testing.T) {
-	_, file := folder(t)
-	if err := named(t, file).Look(); err == nil || !strings.Contains(err.Error(), "is no folder") {
+	media, file := folder(t)
+	if err := named(t, media, file).Look(); err == nil || !strings.Contains(err.Error(), "is no folder") {
 		t.Errorf("%v", err)
 	}
-}
-
-// Guard gives up on a root that stops answering while a file of it is read,
-// and on no other: a read that only takes long goes on.
-func TestGuardGivesUpOnlyWhenTheRootDoesNotAnswer(t *testing.T) {
-	media, film := folder(t)
-	r := named(t, media)
-	m := standIn(t, r, 100*time.Millisecond)
-	done := make(chan struct{})
-	gone := make(chan struct{}, 1)
-	returned := make(chan struct{})
-	go func() {
-		defer close(returned)
-		r.Guard(done, film, func() { gone <- struct{}{} })
-	}()
-	select {
-	case <-gone:
-		t.Fatal("given up on a root that answers")
-	case <-time.After(400 * time.Millisecond):
-	}
-	m.hang(media)
-	select {
-	case <-gone:
-	case <-time.After(5 * time.Second):
-		t.Fatal("not given up")
-	}
-	soon(t, "the guard", func() { <-returned })
-	close(done)
 }

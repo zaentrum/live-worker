@@ -36,19 +36,19 @@ func TestCheck(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, err := r.Check(inside); err != nil || got != inside {
+	if got, err := check(r, inside); err != nil || got != inside {
 		t.Fatalf("inside: %q %v", got, err)
 	}
 	for _, p := range []string{outside, escape, filepath.Join(media, "dir")} {
-		_, err := r.Check(p)
+		_, err := check(r, p)
 		if !errors.Is(err, ErrOutside) || !errors.Is(err, api.ErrBadRequest) {
 			t.Errorf("%s: %v", p, err)
 		}
 	}
-	if _, err := r.Check(filepath.Join(media, "missing.mkv")); !errors.Is(err, os.ErrNotExist) {
+	if _, err := check(r, filepath.Join(media, "missing.mkv")); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("missing: %v", err)
 	}
-	if _, err := r.Check(media + "/../other/b.mkv"); !errors.Is(err, api.ErrBadRequest) {
+	if _, err := check(r, media+"/../other/b.mkv"); !errors.Is(err, api.ErrBadRequest) {
 		t.Errorf("unclean path: %v", err)
 	}
 	if _, err := New(nil); err == nil {

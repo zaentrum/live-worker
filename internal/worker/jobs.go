@@ -241,7 +241,7 @@ func classify(err error) (class, scope string, status int) {
 		return api.ClassStorage, "", http.StatusServiceUnavailable
 	case errors.As(err, &se):
 		return api.ClassSource, se.scope, http.StatusUnprocessableEntity
-	case errors.Is(err, errOverload), errors.Is(err, errNoSession):
+	case errors.Is(err, errOverload), errors.Is(err, errNoSession), errors.Is(err, paths.ErrBusy):
 		return api.ClassBusy, "", http.StatusServiceUnavailable
 	case errors.Is(err, api.ErrBadRequest):
 		return api.ClassBad, "", http.StatusBadRequest

@@ -67,8 +67,8 @@ func (w *worker) runSubtitle(ctx context.Context, j *jobState, req api.SubtitleR
 	}
 	// What is opened here beside the libraries is the file the path check
 	// resolves the source to; "" (gone meanwhile) leaves the source to them.
-	path, err := w.roots.Check(req.Source.Path)
-	if errors.Is(err, paths.ErrAway) {
+	path, err := w.roots.Check(ctx, req.Source.Path)
+	if errors.Is(err, paths.ErrAway) || errors.Is(err, paths.ErrBusy) {
 		return nil, 0, "", err
 	}
 	if err != nil {

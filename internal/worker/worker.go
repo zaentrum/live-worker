@@ -440,8 +440,8 @@ func (w *worker) sourceEnd(src api.Source) (float64, error) {
 	return float64(d) / 1e6, nil
 }
 
-func (w *worker) checkSource(src api.Source) error {
-	_, err := w.roots.Check(src.Key())
+func (w *worker) checkSource(ctx context.Context, src api.Source) error {
+	_, err := w.roots.Check(ctx, src.Key())
 	if errors.Is(err, os.ErrNotExist) {
 		return openErr("%s: %v", src.Key(), err)
 	}
@@ -468,7 +468,7 @@ func (w *worker) handleJob(rw http.ResponseWriter, r *http.Request, kind string)
 		w.fail(rw, "", err)
 		return
 	}
-	if err := w.checkSource(req.Source); err != nil {
+	if err := w.checkSource(r.Context(), req.Source); err != nil {
 		w.fail(rw, "", err)
 		return
 	}
@@ -548,7 +548,7 @@ func (w *worker) handleSubtitle(rw http.ResponseWriter, r *http.Request) {
 		w.fail(rw, "", err)
 		return
 	}
-	if err := w.checkSource(req.Source); err != nil {
+	if err := w.checkSource(r.Context(), req.Source); err != nil {
 		w.fail(rw, "", err)
 		return
 	}

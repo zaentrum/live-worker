@@ -135,7 +135,7 @@ A failure answers `api.ErrorBody` as JSON (`error`, `class`, `scope`,
 | 401 | `unauthorized` | the token is missing or wrong | |
 | 422 | `source` | the source cannot make it (unreadable, undecodable, ends early); `scope` `source` or `segment` | do not retry; remembered for `LIVE_WORKER_BREAKER_COOLDOWN` |
 | 422 | `circuit` | the source failed `LIVE_WORKER_BREAKER_FAILURES` times lately | do not retry before `Retry-After` |
-| 503 | `busy` | no slot before the deadline, the queue is full, or no slot to spare for a prefetch | retry after `Retry-After` |
+| 503 | `busy` | no slot before the deadline, the queue is full, no slot to spare for a prefetch, or too many calls of a media root at once | retry after `Retry-After` |
 | 503 | `storage-away` | the media root of the source is not there, or does not answer | say that the title cannot be played now |
 | 504 | `deadline` | the deadline passed | |
 | 502 | `internal` | every worker process tried failed (crashed, killed, an error of its own) | |
@@ -145,15 +145,28 @@ answered has had them.
 
 ### Media roots
 
-A media root can be a volume on a server of its own. The supervisor starts
-with the roots that are there and looks for the others every minute, and when a
-source under one is asked for. A call on a root is waited for 10 seconds, and
-at most 16 of one root's are out at once. A source is opened before a worker
-process is taken for it, and while its job runs it is opened again every few
-seconds: when that is not answered in time the job is given up and its worker
-process drained, or killed when it cannot let go. A read that only takes long
-goes on. A source of a root that is not there or does not answer is
-`storage-away`; only the root it lies under is asked.
+With **one root** it has to be there at the start, and a source under it is
+resolved and looked at (a stat) before a job, with no limit of its own: the
+limits of a job apply, and no answer is `storage-away`.
+
+With **several roots** each can be a volume on a server of its own. The
+supervisor starts with the roots that are there and looks for the others every
+minute, and when a source under one is asked for.
+
+- A source is also opened before a worker process is taken for it, within the
+  request's deadline, and nothing outside the roots is opened. A call on a
+  root is waited for 10 seconds, counted from when it has one of the root's 16
+  places; who gets no place in time is answered `busy`.
+- A source of a root that is not there, or does not answer, is
+  `storage-away`; only the root it lies under is asked.
+- A job under way is ended by nothing but itself, however slow its reads: it is
+  done, fails, or meets its timeout or the stall watchdog. When it fails, its
+  root is asked once, and if that does not answer the answer is `storage-away`.
+
+A worker process that does not end when killed (stuck in the kernel on a
+storage that does not answer) is left behind after 10 seconds: its slot counts
+as down and a new process takes its place, while there are no more such than
+slots. `/readyz` says how many in `stuck`.
 
 ## How a job runs
 

@@ -1,6 +1,7 @@
 package supervisor
 
 import (
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -100,11 +101,18 @@ func decode(r *http.Request, v any) error {
 func storageAway() *result { return failure(api.ClassStorage, paths.ErrAway.Error(), 0) }
 
 // refusal is the result for a request that cannot run: malformed (400),
-// naming a path outside the roots (400), a source that is not there (422) or
-// one whose root does not answer (503).
+// naming a path outside the roots (400), a source that is not there (422), one
+// whose root does not answer (503) or could not be asked: busy (503), or past
+// the request's deadline (504).
 func refusal(err error) *result {
 	if errors.Is(err, paths.ErrAway) {
 		return storageAway()
+	}
+	if errors.Is(err, paths.ErrBusy) {
+		return failure(api.ClassBusy, paths.ErrBusy.Error(), time.Second)
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return failure(api.ClassDeadline, "deadline passed asking for the source", 0)
 	}
 	if errors.Is(err, os.ErrNotExist) {
 		r := failure(api.ClassSource, err.Error(), 0)
@@ -125,6 +133,22 @@ func (s *Supervisor) deadline(ms int, def, most time.Duration) time.Time {
 		d = time.Duration(ms) * time.Millisecond
 	}
 	return time.Now().Add(min(d, most))
+}
+
+// checked is the path check before a job, and the job's deadline. With several
+// roots the deadline counts from before the check, which is waited for within
+// it; with one from after it, however long it took.
+func (s *Supervisor) checked(ctx context.Context, path string, ms int, def, most time.Duration) (time.Time, error) {
+	deadline := s.deadline(ms, def, most)
+	cctx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	if _, err := s.roots.Check(cctx, path); err != nil {
+		return deadline, err
+	}
+	if !s.roots.Several() {
+		deadline = s.deadline(ms, def, most)
+	}
+	return deadline, nil
 }
 
 // subtitleMax is the longest a subtitle job may take: a whole file's read in
@@ -164,8 +188,9 @@ func (s *Supervisor) handleJob(rw http.ResponseWriter, r *http.Request, kind str
 	if err == nil {
 		err = req.Normalize(kind)
 	}
+	var deadline time.Time
 	if err == nil {
-		_, err = s.roots.Check(req.Source.Key())
+		deadline, err = s.checked(r.Context(), req.Source.Key(), req.DeadlineMs, s.cfg.Deadline, s.cfg.MaxDeadline)
 	}
 	track := req.Track
 	if track == "" {
@@ -176,7 +201,7 @@ func (s *Supervisor) handleJob(rw http.ResponseWriter, r *http.Request, kind str
 		return
 	}
 	j := &job{kind: kind, path: "/v1/" + kind, track: req.Track, lane: s.laneFor(req.Track), source: req.Source.Key(),
-		key: req.Key(kind), priority: req.Priority, deadline: s.deadline(req.DeadlineMs, s.cfg.Deadline, s.cfg.MaxDeadline)}
+		key: req.Key(kind), priority: req.Priority, deadline: deadline}
 	j.body = func(remaining time.Duration) []byte {
 		q := req
 		q.DeadlineMs = max(1, int(remaining.Milliseconds()))
@@ -194,16 +219,16 @@ func (s *Supervisor) handleSubtitle(rw http.ResponseWriter, r *http.Request) {
 	if err == nil {
 		err = req.Normalize()
 	}
+	var deadline time.Time
 	if err == nil {
-		_, err = s.roots.Check(req.Source.Path)
+		deadline, err = s.checked(r.Context(), req.Source.Path, req.DeadlineMs, s.cfg.SubtitleDeadline, s.subtitleMax())
 	}
 	if err != nil {
 		s.answer(rw, api.KindSubtitle, "subtitle", refusal(err), false, t0)
 		return
 	}
 	j := &job{kind: api.KindSubtitle, path: "/v1/subtitle", track: "subtitle", lane: s.laneFor("subtitle"),
-		source: req.Source.Path, key: req.Key(), priority: api.PriorityPlayhead,
-		deadline: s.deadline(req.DeadlineMs, s.cfg.SubtitleDeadline, s.subtitleMax())}
+		source: req.Source.Path, key: req.Key(), priority: api.PriorityPlayhead, deadline: deadline}
 	j.body = func(remaining time.Duration) []byte {
 		q := req
 		q.DeadlineMs = max(1, int(remaining.Milliseconds()))
