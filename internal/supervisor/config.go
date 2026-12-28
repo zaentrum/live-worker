@@ -33,6 +33,8 @@ type Config struct {
 	Token string
 	// MediaRoots are the folders sources may be read from.
 	MediaRoots []string
+	// RootsLook is how often the roots that were not there are looked for.
+	RootsLook time.Duration
 
 	// GPUSlots worker processes encode video on the GPU, one job each at a
 	// time: the encode sessions this supervisor may hold. CPUSlots worker
@@ -120,6 +122,9 @@ func (c *Config) Defaults() {
 	}
 	if c.PrefetchReserve < 0 {
 		c.PrefetchReserve = 0
+	}
+	if c.RootsLook <= 0 {
+		c.RootsLook = time.Minute
 	}
 	if c.Deadline <= 0 {
 		c.Deadline = 12 * time.Second

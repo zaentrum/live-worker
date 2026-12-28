@@ -285,7 +285,11 @@ func (w *worker) fail(rw http.ResponseWriter, id string, err error) {
 	c.(*atomic.Int64).Add(1)
 	log.Printf("job %s: %s: %v", id, class, err)
 	rw.Header().Set(api.HeaderSlot, w.cfg.ID)
-	writeJSON(rw, status, api.ErrorBody{Error: err.Error(), Class: class, Scope: scope, Job: id})
+	msg := err.Error()
+	if class == api.ClassStorage {
+		msg = paths.ErrAway.Error()
+	}
+	writeJSON(rw, status, api.ErrorBody{Error: msg, Class: class, Scope: scope, Job: id})
 }
 
 // admit waits for a job slot until the job's deadline.

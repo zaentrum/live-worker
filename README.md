@@ -136,11 +136,24 @@ A failure answers `api.ErrorBody` as JSON (`error`, `class`, `scope`,
 | 422 | `source` | the source cannot make it (unreadable, undecodable, ends early); `scope` `source` or `segment` | do not retry; remembered for `LIVE_WORKER_BREAKER_COOLDOWN` |
 | 422 | `circuit` | the source failed `LIVE_WORKER_BREAKER_FAILURES` times lately | do not retry before `Retry-After` |
 | 503 | `busy` | no slot before the deadline, the queue is full, or no slot to spare for a prefetch | retry after `Retry-After` |
+| 503 | `storage-away` | the media root of the source is not there, or does not answer | say that the title cannot be played now |
 | 504 | `deadline` | the deadline passed | |
 | 502 | `internal` | every worker process tried failed (crashed, killed, an error of its own) | |
 
 Retries across worker processes happen inside the supervisor; what is
 answered has had them.
+
+### Media roots
+
+A media root can be a volume on a server of its own. The supervisor starts
+with the roots that are there and looks for the others every minute, and when a
+source under one is asked for. A call on a root is waited for 10 seconds, and
+at most 16 of one root's are out at once. A source is opened before a worker
+process is taken for it, and while its job runs it is opened again every few
+seconds: when that is not answered in time the job is given up and its worker
+process drained, or killed when it cannot let go. A read that only takes long
+goes on. A source of a root that is not there or does not answer is
+`storage-away`; only the root it lies under is asked.
 
 ## How a job runs
 

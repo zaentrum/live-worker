@@ -14,6 +14,7 @@ import (
 	"github.com/asticode/go-astiav"
 
 	"github.com/zaentrum/live-worker/api"
+	"github.com/zaentrum/live-worker/internal/paths"
 )
 
 // jobState is one running job: what it is, how far it got, and the switch
@@ -236,6 +237,8 @@ func classify(err error) (class, scope string, status int) {
 	switch {
 	case errors.As(err, &ab):
 		return api.ClassDeadline, "", http.StatusGatewayTimeout
+	case errors.Is(err, paths.ErrAway):
+		return api.ClassStorage, "", http.StatusServiceUnavailable
 	case errors.As(err, &se):
 		return api.ClassSource, se.scope, http.StatusUnprocessableEntity
 	case errors.Is(err, errOverload), errors.Is(err, errNoSession):

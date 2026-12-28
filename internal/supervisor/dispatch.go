@@ -11,6 +11,7 @@ import (
 
 	"github.com/zaentrum/live-worker/api"
 	"github.com/zaentrum/live-worker/client"
+	"github.com/zaentrum/live-worker/internal/paths"
 )
 
 // job is one request as the supervisor runs it.
@@ -123,7 +124,7 @@ func (s *Supervisor) lead(f *flight, j *job) *result {
 	if !ok {
 		return failure(api.ClassCircuit, fmt.Sprintf("the source failed %d times lately; its circuit is open", s.cfg.BreakerFailures), retryAfter)
 	}
-	r := s.run(f.ctx, j)
+	r := s.runGuarded(f.ctx, j)
 	switch r.class {
 	case "":
 		s.breaker.success(j.source, trial)
@@ -141,6 +142,23 @@ func (s *Supervisor) lead(f *flight, j *job) *result {
 		s.breaker.failure(j.source, j.key, trial)
 	default:
 		s.breaker.abandon(j.source, trial)
+	}
+	return r
+}
+
+// runGuarded runs the job while its source's media root answers. A worker
+// process reads the source itself and waits on a root that hangs for as long
+// as it hangs: the job is given up then, its process drained (and killed when
+// it cannot let go), so no slot is kept by it.
+func (s *Supervisor) runGuarded(fctx context.Context, j *job) *result {
+	ctx, cancel := context.WithCancelCause(fctx)
+	defer cancel(nil)
+	go s.roots.Guard(ctx.Done(), j.source, func() { cancel(paths.ErrAway) })
+	r := s.run(ctx, j)
+	if r.class != "" && errors.Is(context.Cause(ctx), paths.ErrAway) {
+		away := storageAway()
+		away.attempts = r.attempts
+		return away
 	}
 	return r
 }

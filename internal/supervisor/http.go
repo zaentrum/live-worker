@@ -16,6 +16,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
 	"github.com/zaentrum/live-worker/api"
+	"github.com/zaentrum/live-worker/internal/paths"
 )
 
 // Handler is the supervisor's HTTP API:
@@ -90,9 +91,17 @@ func decode(r *http.Request, v any) error {
 	return nil
 }
 
+// storageAway is the answer for a source whose media root is not there or does
+// not answer (503).
+func storageAway() *result { return failure(api.ClassStorage, paths.ErrAway.Error(), 0) }
+
 // refusal is the result for a request that cannot run: malformed (400),
-// naming a path outside the roots (400) or a source that is not there (422).
+// naming a path outside the roots (400), a source that is not there (422) or
+// one whose root does not answer (503).
 func refusal(err error) *result {
+	if errors.Is(err, paths.ErrAway) {
+		return storageAway()
+	}
 	if errors.Is(err, os.ErrNotExist) {
 		r := failure(api.ClassSource, err.Error(), 0)
 		r.errBody.Scope = api.ScopeSource

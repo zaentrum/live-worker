@@ -15,6 +15,7 @@ import (
 
 	"github.com/zaentrum/live-worker/api"
 	"github.com/zaentrum/live-worker/internal/mkvsub"
+	"github.com/zaentrum/live-worker/internal/paths"
 	"github.com/zaentrum/live-worker/internal/subtitle"
 )
 
@@ -67,6 +68,9 @@ func (w *worker) runSubtitle(ctx context.Context, j *jobState, req api.SubtitleR
 	// What is opened here beside the libraries is the file the path check
 	// resolves the source to; "" (gone meanwhile) leaves the source to them.
 	path, err := w.roots.Check(req.Source.Path)
+	if errors.Is(err, paths.ErrAway) {
+		return nil, 0, "", err
+	}
 	if err != nil {
 		path = ""
 	}

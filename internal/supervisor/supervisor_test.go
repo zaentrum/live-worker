@@ -31,7 +31,7 @@ import (
 // API without the media libraries. What a fake does is chosen by its -fault
 // (crash, stall, slow, busy, wedged, leak) and by the source's file name
 // (bad…: the segment fails, broken…: the whole source fails, slow…: it
-// takes 3 s).
+// takes 3 s; stuck…: it never returns).
 
 func TestMain(m *testing.M) {
 	if os.Getenv("LIVE_WORKER_FAKE_SLOT") == "1" {
@@ -95,6 +95,8 @@ func fakeSlot() {
 			case *fault == "busy":
 				reply(w, 503, api.ErrorBody{Class: api.ClassBusy, Error: "no hardware encode session"})
 				return
+			case strings.HasPrefix(base, "stuck"):
+				select {} // a read that waits for its storage
 			case *fault == "slow" || strings.HasPrefix(base, "slow"):
 				select {
 				case <-time.After(3 * time.Second):

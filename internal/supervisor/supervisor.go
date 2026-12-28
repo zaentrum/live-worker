@@ -49,6 +49,9 @@ func New(cfg Config) (*Supervisor, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := roots.Look(); err != nil {
+		return nil, err
+	}
 	s := &Supervisor{cfg: cfg, roots: roots, metrics: newMetrics(), memory: newMemory(cfg.BreakerCooldown),
 		flights: map[string]*flight{}}
 	s.breaker = newBreaker(cfg.BreakerFailures, cfg.BreakerWindow, cfg.BreakerCooldown, func(to string) {
@@ -94,7 +97,36 @@ func (s *Supervisor) Start() error {
 	}()
 	log.Printf("supervisor: %d gpu, %d cpu and %d subtitle slots (%s backend), media roots %v", s.cfg.GPUSlots,
 		s.cfg.CPUSlots, s.cfg.SubtitleSlots, s.cfg.HW, s.roots.List())
+	if missing := s.roots.Missing(); len(missing) > 0 {
+		log.Printf("supervisor: media roots %v are not there: looked for every %s", missing, s.cfg.RootsLook)
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			s.lookForRoots(s.ctx)
+		}()
+	}
 	return nil
+}
+
+// lookForRoots looks for the media roots that were not there, until each was
+// found.
+func (s *Supervisor) lookForRoots(ctx context.Context) {
+	t := time.NewTicker(s.cfg.RootsLook)
+	defer t.Stop()
+	for missing := s.roots.Missing(); len(missing) > 0; {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		if err := s.roots.Look(); err != nil {
+			log.Printf("supervisor: %v", err)
+		}
+		if now := s.roots.Missing(); len(now) < len(missing) {
+			log.Printf("supervisor: media roots %v", s.roots.List())
+			missing = now
+		}
+	}
 }
 
 // watch checks every worker process: its memory five times a second, its
