@@ -16,6 +16,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"github.com/zaentrum/live-worker/internal/names"
 )
 
 // Tracks.
@@ -52,8 +54,12 @@ const MaxSegmentSec = 20
 const DefaultAudioKbps = 160
 
 // Source is what a job reads: an original media file, or a package rendition
-// (its media playlist; its segments are read as one input). Paths are
-// absolute and must lie under one of the worker's media roots.
+// (its media playlist; its segments are read as one input). Each is given by a
+// full path, or by the file's name, a volume and the path from the volume's top
+// ("media:/movies/…"), which the worker makes a path by its own mount table
+// (MEDIA_VOLUMES). Send names only to a worker whose status says
+// "fileNames": 1. Either way the file must lie under one of the worker's media
+// roots.
 type Source struct {
 	Path      string `json:"path,omitempty"`
 	Rendition string `json:"rendition,omitempty"`
@@ -245,8 +251,11 @@ func (s Source) check() error {
 		return bad("source: path and rendition both set")
 	}
 	p := s.Key()
-	if err := CheckPath(p); err != nil {
-		return err
+	// What is no name has to be a full path.
+	if named, _ := names.IsName(p); !named {
+		if err := CheckPath(p); err != nil {
+			return err
+		}
 	}
 	if s.IsRendition() && !strings.HasSuffix(strings.ToLower(p), ".m3u8") {
 		return bad("source rendition %q is no media playlist (.m3u8)", p)

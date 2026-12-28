@@ -1,6 +1,7 @@
 package supervisor
 
 import (
+	"cmp"
 	"context"
 	"crypto/subtle"
 	"encoding/json"
@@ -17,6 +18,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
 	"github.com/zaentrum/live-worker/api"
+	"github.com/zaentrum/live-worker/internal/names"
 	"github.com/zaentrum/live-worker/internal/paths"
 )
 
@@ -105,6 +107,10 @@ func storageAway() *result { return failure(api.ClassStorage, paths.ErrAway.Erro
 // whose root does not answer (503) or could not be asked: busy (503), or past
 // the request's deadline (504).
 func refusal(err error) *result {
+	var fault *names.Error
+	if errors.As(err, &fault) && (fault.Answer == names.NotMounted || fault.Answer == names.StorageAway) {
+		return storageAway()
+	}
 	if errors.Is(err, paths.ErrAway) {
 		return storageAway()
 	}
@@ -135,14 +141,44 @@ func (s *Supervisor) deadline(ms int, def, most time.Duration) time.Time {
 	return time.Now().Add(min(d, most))
 }
 
+// local is the path a source has here: that of a name by the mount table, a
+// full path as it is (name ""). From here on a job knows only the path: the
+// places of the table are apart, so it says the volume with the file, and
+// what is kept by file keeps two volumes apart.
+func (s *Supervisor) local(value string) (path, name string, err error) {
+	if named, _ := names.IsName(value); !named {
+		return value, "", nil
+	}
+	path, err = s.cfg.Volumes.Path(value)
+	return path, value, err
+}
+
+// logAway names the volume of a named source that was answered storage-away.
+func logAway(name string, res *result, err error) {
+	if name == "" || res.class != api.ClassStorage {
+		return
+	}
+	volume, _, _ := strings.Cut(name, ":")
+	why := api.ClassStorage
+	var fault *names.Error
+	if errors.As(err, &fault) {
+		why = string(fault.Answer)
+	}
+	log.Printf("supervisor: volume %s: %s", volume, why)
+}
+
 // checked is the path check before a job, and the job's deadline. With several
 // roots the deadline counts from before the check, which is waited for within
-// it; with one from after it, however long it took.
-func (s *Supervisor) checked(ctx context.Context, path string, ms int, def, most time.Duration) (time.Time, error) {
+// it; with one from after it, however long it took. name is the name the path
+// came by, "" for a full path.
+func (s *Supervisor) checked(ctx context.Context, path, name string, ms int, def, most time.Duration) (time.Time, error) {
 	deadline := s.deadline(ms, def, most)
 	cctx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 	if _, err := s.roots.Check(cctx, path); err != nil {
+		if name != "" {
+			err = s.roots.Named(cctx, s.cfg.Volumes, name, path, err)
+		}
 		return deadline, err
 	}
 	if !s.roots.Several() {
@@ -188,20 +224,31 @@ func (s *Supervisor) handleJob(rw http.ResponseWriter, r *http.Request, kind str
 	if err == nil {
 		err = req.Normalize(kind)
 	}
+	var path, name string
+	if err == nil {
+		path, name, err = s.local(req.Source.Key())
+	}
 	var deadline time.Time
 	if err == nil {
-		deadline, err = s.checked(r.Context(), req.Source.Key(), req.DeadlineMs, s.cfg.Deadline, s.cfg.MaxDeadline)
+		if req.Source.IsRendition() {
+			req.Source.Rendition = path
+		} else {
+			req.Source.Path = path
+		}
+		deadline, err = s.checked(r.Context(), path, name, req.DeadlineMs, s.cfg.Deadline, s.cfg.MaxDeadline)
 	}
 	track := req.Track
 	if track == "" {
 		track = api.TrackVideo
 	}
 	if err != nil {
-		s.answer(rw, kind, track, refusal(err), false, t0)
+		res := refusal(err)
+		logAway(name, res, err)
+		s.answer(rw, kind, track, res, false, t0)
 		return
 	}
 	j := &job{kind: kind, path: "/v1/" + kind, track: req.Track, lane: s.laneFor(req.Track), source: req.Source.Key(),
-		key: req.Key(kind), priority: req.Priority, deadline: deadline}
+		asked: cmp.Or(name, req.Source.Key()), key: req.Key(kind), priority: req.Priority, deadline: deadline}
 	j.body = func(remaining time.Duration) []byte {
 		q := req
 		q.DeadlineMs = max(1, int(remaining.Milliseconds()))
@@ -209,6 +256,7 @@ func (s *Supervisor) handleJob(rw http.ResponseWriter, r *http.Request, kind str
 		return b
 	}
 	res, coalesced := s.execute(r.Context(), j)
+	logAway(name, res, nil)
 	s.answer(rw, kind, req.Track, res, coalesced, t0)
 }
 
@@ -219,16 +267,24 @@ func (s *Supervisor) handleSubtitle(rw http.ResponseWriter, r *http.Request) {
 	if err == nil {
 		err = req.Normalize()
 	}
+	var path, name string
+	if err == nil {
+		path, name, err = s.local(req.Source.Path)
+	}
 	var deadline time.Time
 	if err == nil {
-		deadline, err = s.checked(r.Context(), req.Source.Path, req.DeadlineMs, s.cfg.SubtitleDeadline, s.subtitleMax())
+		req.Source.Path = path
+		deadline, err = s.checked(r.Context(), path, name, req.DeadlineMs, s.cfg.SubtitleDeadline, s.subtitleMax())
 	}
 	if err != nil {
-		s.answer(rw, api.KindSubtitle, "subtitle", refusal(err), false, t0)
+		res := refusal(err)
+		logAway(name, res, err)
+		s.answer(rw, api.KindSubtitle, "subtitle", res, false, t0)
 		return
 	}
 	j := &job{kind: api.KindSubtitle, path: "/v1/subtitle", track: "subtitle", lane: s.laneFor("subtitle"),
-		source: req.Source.Path, key: req.Key(), priority: api.PriorityPlayhead, deadline: deadline}
+		source: req.Source.Path, asked: cmp.Or(name, req.Source.Path), key: req.Key(), priority: api.PriorityPlayhead,
+		deadline: deadline}
 	j.body = func(remaining time.Duration) []byte {
 		q := req
 		q.DeadlineMs = max(1, int(remaining.Milliseconds()))
@@ -236,6 +292,7 @@ func (s *Supervisor) handleSubtitle(rw http.ResponseWriter, r *http.Request) {
 		return b
 	}
 	res, coalesced := s.execute(r.Context(), j)
+	logAway(name, res, nil)
 	s.answer(rw, api.KindSubtitle, "subtitle", res, coalesced, t0)
 }
 
@@ -281,6 +338,9 @@ type Status struct {
 	Lanes    []LaneStatus  `json:"lanes"`
 	Circuits []openCircuit `json:"openCircuits"`
 	Flights  int           `json:"flights"`
+	// FileNames says that a source may be a file's name (api.Source), not
+	// only a full path: a caller sends names while it reads 1 here.
+	FileNames int `json:"fileNames"`
 }
 
 // LaneStatus is one lane.
@@ -310,7 +370,7 @@ type SlotStatus struct {
 // State is the supervisor's status.
 func (s *Supervisor) State() Status {
 	ready, why := s.Ready()
-	st := Status{Ready: ready, Reason: why, Circuits: s.breaker.list()}
+	st := Status{Ready: ready, Reason: why, Circuits: s.breaker.list(), FileNames: 1}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	st.Flights = len(s.flights)
@@ -322,7 +382,7 @@ func (s *Supervisor) State() Status {
 		}
 		ls := LaneStatus{Name: l.name, Slots: l.size(), Queued: len(l.waiters), Reserve: l.reserve}
 		for _, c := range l.children {
-			w := SlotStatus{ID: c.id, State: c.state.String(), Restarts: c.restarts, LastSource: c.lastSource}
+			w := SlotStatus{ID: c.id, State: c.state.String(), Restarts: c.restarts, LastSource: c.lastAsked}
 			if c.state != stateDown {
 				w.PID, w.Backend, w.Note, w.FFmpeg, w.RSS = c.pid, c.health.Backend, c.health.Note, c.health.FFmpeg, c.rss
 				if !c.upSince.IsZero() {

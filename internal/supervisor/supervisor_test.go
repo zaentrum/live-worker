@@ -111,12 +111,17 @@ func fakeSlot() {
 				return
 			}
 			time.Sleep(20 * time.Millisecond)
+			// echo…: what was made holds what the source's file holds.
+			var echo []byte
+			if strings.HasPrefix(base, "echo") {
+				echo, _ = os.ReadFile(req.Source.Key())
+			}
 			if kind == "subtitle" {
 				w.Header().Set("Content-Type", "text/vtt")
-				_, _ = w.Write([]byte("WEBVTT\n\n"))
+				_, _ = w.Write([]byte("WEBVTT\n\n" + string(echo)))
 				return
 			}
-			init, frag := []byte("INIT-"+*id), []byte("FRAG")
+			init, frag := []byte("INIT-"+*id+string(echo)), []byte("FRAG")
 			res := api.Result{Job: *id + "-1", Slot: *id, Path: "fake", InitLength: len(init), Timing: api.Timing{Total: 20}}
 			w.Header().Set("Content-Type", "video/mp4")
 			w.Header().Set(api.HeaderInitLength, strconv.Itoa(len(init)))

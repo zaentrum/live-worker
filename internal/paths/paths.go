@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/zaentrum/live-worker/api"
+	"github.com/zaentrum/live-worker/internal/names"
 )
 
 const (
@@ -48,6 +49,9 @@ type Roots struct {
 	rest  *root // the files under no root by their name
 	// open is os.Open (tests: an open that hangs, and the opens counted).
 	open func(string) (*os.File, error)
+	// check is names.Table.Check without a mark (tests: the roots it is asked
+	// about, and one of them that hangs).
+	check func(t names.Table, name string, roots []string) (string, error)
 
 	mu     sync.Mutex // limit, before, and each root's real, looking, since, wrong and late
 	limit  time.Duration
@@ -75,7 +79,10 @@ func New(roots []string) (*Roots, error) {
 	if len(roots) == 0 {
 		return nil, errors.New("no media roots")
 	}
-	r := &Roots{rest: newRoot(""), limit: Limit, open: os.Open}
+	r := &Roots{rest: newRoot(""), limit: Limit, open: os.Open,
+		check: func(t names.Table, name string, roots []string) (string, error) {
+			return t.Check(name, roots, nil) // no mark: this worker knows no storage
+		}}
 	for _, name := range roots {
 		if !filepath.IsAbs(name) {
 			return nil, fmt.Errorf("media root %q is not absolute", name)
@@ -415,6 +422,54 @@ func (r *Roots) Check(ctx context.Context, p string) (string, error) {
 		return outside()
 	}
 	return res, nil
+}
+
+// Named is Check's error err for the file called name, whose path here is p,
+// with what the rule for names knows before it says anything about the file
+// (names.Table.Check): a volume that is not mounted here, or whose folder is
+// not there, is that volume's *names.Error. A root that does not answer is
+// ErrAway, one that could not be asked ErrBusy. Every other case stays err. It
+// asks the storage, within the limit and ctx, so it is for a check that failed.
+func (r *Roots) Named(ctx context.Context, t names.Table, name, p string, err error) error {
+	if errors.Is(err, ErrAway) || errors.Is(err, ErrBusy) || ctx.Err() != nil {
+		return err
+	}
+	o := r.owner(p)
+	lying := []string{} // never nil: nil is every place of the table
+	every := make([]string, len(r.roots))
+	for i, root := range r.roots {
+		every[i] = root.name
+		if root == o {
+			lying = append(lying, root.name)
+		}
+	}
+	if o == nil {
+		o = r.rest
+	}
+	ask := func(of *root, roots []string) error {
+		_, said := r.ask(ctx, of, p, func() (string, error) {
+			r.at(p)
+			return r.check(t, name, roots)
+		})
+		return said
+	}
+	// The rule follows every root it is given, so it is given the one p lies
+	// under: one that does not answer then holds up nothing on another. All of
+	// them only for a path that leads out of that one, counted for no root.
+	said := ask(o, lying)
+	var fault *names.Error
+	if errors.As(said, &fault) && fault.Answer == names.Outside && len(lying) < len(every) {
+		said = ask(r.rest, every)
+	}
+	switch {
+	case errors.As(said, &fault):
+		if fault.Answer == names.NotMounted || fault.Answer == names.StorageAway {
+			return fault
+		}
+	case errors.Is(said, ErrAway), errors.Is(said, ErrBusy), errors.Is(said, ctx.Err()) && ctx.Err() != nil:
+		return said
+	}
+	return err
 }
 
 // Away asks the root of the file at p once, with the limit, whether it does

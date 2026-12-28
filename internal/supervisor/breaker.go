@@ -1,6 +1,7 @@
 package supervisor
 
 import (
+	"cmp"
 	"sync"
 	"time"
 
@@ -40,6 +41,18 @@ type circuit struct {
 	state int
 	until time.Time
 	trial bool // a half-open trial is under way
+	// asked is the source as its last failing request gave it (say).
+	asked string
+}
+
+// say keeps how the last failing request gave source, for /v1/status: by its
+// name or by its full path.
+func (b *breaker) say(source, asked string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if c := b.m[source]; c != nil {
+		c.asked = asked
+	}
 }
 
 func newBreaker(failures int, window, cooldown time.Duration, transition func(string)) *breaker {
@@ -183,9 +196,9 @@ func (b *breaker) list() []openCircuit {
 	for s, c := range b.m {
 		switch c.state {
 		case open:
-			out = append(out, openCircuit{Source: s, State: "open", Until: c.until})
+			out = append(out, openCircuit{Source: cmp.Or(c.asked, s), State: "open", Until: c.until})
 		case halfOpen:
-			out = append(out, openCircuit{Source: s, State: "half-open", Until: c.until})
+			out = append(out, openCircuit{Source: cmp.Or(c.asked, s), State: "half-open", Until: c.until})
 		}
 	}
 	return out

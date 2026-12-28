@@ -27,6 +27,7 @@ type child struct {
 	// Guarded by s.mu.
 	state      childState
 	lastSource string
+	lastAsked  string // lastSource as that job's request gave it (/v1/status)
 	jobStart   time.Time
 	pid        int
 	proc       *os.Process
@@ -224,7 +225,7 @@ func (c *child) start(ctx context.Context) error {
 		if err == nil && st == 200 {
 			s.mu.Lock()
 			c.health, c.upSince = h, time.Now()
-			c.lastSource = ""
+			c.lastSource, c.lastAsked = "", ""
 			c.lane.up(c)
 			s.mu.Unlock()
 			s.metrics.slotInfo.WithLabelValues(c.id, c.lane.name, h.Backend, h.FFmpeg).Set(1)

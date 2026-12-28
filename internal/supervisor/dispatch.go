@@ -19,7 +19,8 @@ type job struct {
 	path     string // the worker process's endpoint
 	track    string
 	lane     *lane
-	source   string // the breaker's key
+	source   string // the breaker's key, and what picks the worker that read it last
+	asked    string // the source as the request gave it, a name or a full path: what /v1/status says
 	key      string // identical jobs share it
 	priority string
 	deadline time.Time
@@ -144,10 +145,12 @@ func (s *Supervisor) lead(f *flight, j *job) *result {
 			key = "source#" + strconv.FormatInt(wholeSource.Add(1), 10)
 		}
 		s.breaker.failure(j.source, key, trial)
+		s.breaker.say(j.source, j.asked)
 	case api.ClassInternal:
 		// Every attempt failed on its worker process: when the source is
 		// what kills them, it should stop costing workers too.
 		s.breaker.failure(j.source, j.key, trial)
+		s.breaker.say(j.source, j.asked)
 	default:
 		s.breaker.abandon(j.source, trial)
 	}
@@ -305,7 +308,7 @@ func (s *Supervisor) settle(j *job, a *attempt, fctx context.Context) outcome {
 	switch {
 	case a.err == nil:
 		s.mu.Lock()
-		c.lastSource = j.source
+		c.lastSource, c.lastAsked = j.source, j.asked
 		l.free(c)
 		s.mu.Unlock()
 		if a.reply.Status == http.StatusOK {
