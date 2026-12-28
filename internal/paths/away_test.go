@@ -236,6 +236,34 @@ func TestARootThatHangsAtTheStartIsFoundWhenItAnswers(t *testing.T) {
 	})
 }
 
+// With one root that answers, a check is one call of the storage, and a job
+// that ends at once is not watched with any.
+func TestOneRootIsAskedOnceForACheck(t *testing.T) {
+	media, film := folder(t)
+	r := named(t, media)
+	if err := r.Look(); err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	r.SetBefore(func(string) { calls.Add(1) })
+	for range 3 {
+		if got, err := r.Check(film); err != nil || got != film {
+			t.Fatalf("%q %v", got, err)
+		}
+	}
+	done, returned := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(returned)
+		r.Guard(done, film, func() { t.Error("given up") })
+	}()
+	time.Sleep(50 * time.Millisecond)
+	close(done)
+	<-returned
+	if n := calls.Load(); n != 3 {
+		t.Errorf("%d calls of the storage for 3 checks", n)
+	}
+}
+
 // A stat can be answered from what the client keeps while the server is away:
 // Check opens the file too, and gives up on an open that hangs.
 func TestCheckOpensTheFile(t *testing.T) {

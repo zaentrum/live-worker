@@ -329,27 +329,10 @@ func (r *Roots) Check(p string) (string, error) {
 	return "", fmt.Errorf("%w: %w: %q", api.ErrBadRequest, ErrOutside, p)
 }
 
-// Reach opens the file at p and closes it again, with the limit: an open asks
-// the server, where a stat or a read may be answered from what is kept. Its
-// error is ErrAway when the root does not answer.
-func (r *Roots) Reach(p string) error {
-	o := r.owner(p)
-	if o == nil {
-		o = r.rest
-	}
-	_, err := r.ask(o, p, func() (string, error) {
-		f, err := os.Open(p)
-		if err == nil {
-			err = f.Close()
-		}
-		return "", err
-	})
-	return err
-}
-
-// Guard watches the root of the file at p while something else reads it, and
-// calls away once should it no longer answer: a read that only takes long is
-// let go on. It returns when done is closed.
+// Guard watches the root of the file at p while something else reads it: it
+// checks p again and again (Check, which opens the file) and calls away once
+// should the root no longer answer. A read that only takes long is let go on.
+// It returns when done is closed.
 func (r *Roots) Guard(done <-chan struct{}, p string, away func()) {
 	limit, _ := r.settings()
 	t := time.NewTimer(limit / 10)
@@ -360,7 +343,7 @@ func (r *Roots) Guard(done <-chan struct{}, p string, away func()) {
 			return
 		case <-t.C:
 		}
-		if errors.Is(r.Reach(p), ErrAway) {
+		if _, err := r.Check(p); errors.Is(err, ErrAway) {
 			away()
 			return
 		}
