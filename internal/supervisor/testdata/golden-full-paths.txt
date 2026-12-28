@@ -1,0 +1,105 @@
+== a segment
+200
+Content-Type: video/mp4
+Live-Worker-Result: {"job":"gpu-0-1","slot":"gpu-0","path":"fake","index":0,"start":0,"end":0,"frames":0,"bytes":0,"timescale":0,"firstPts":0,"endPts":0,"dropped":0,"initLength":10,"codecHash":"","kbps":0,"timing":{"queue":0,"open":0,"seek":0,"setup":0,"first":0,"process":0,"mux":0,"total":20}}
+Live-Worker-Init-Length: 10
+Live-Worker-Codec: c0dec
+Live-Worker-Slot: gpu-0
+Live-Worker-Attempts: 1
+INIT-gpu-0FRAG
+== an init
+200
+Content-Type: video/mp4
+Live-Worker-Result: {"job":"gpu-0-1","slot":"gpu-0","path":"fake","index":0,"start":0,"end":0,"frames":0,"bytes":0,"timescale":0,"firstPts":0,"endPts":0,"dropped":0,"initLength":10,"codecHash":"","kbps":0,"timing":{"queue":0,"open":0,"seek":0,"setup":0,"first":0,"process":0,"mux":0,"total":20}}
+Live-Worker-Init-Length: 10
+Live-Worker-Codec: c0dec
+Live-Worker-Slot: gpu-0
+Live-Worker-Attempts: 1
+INIT-gpu-0
+== a rendition
+200
+Content-Type: video/mp4
+Live-Worker-Result: {"job":"gpu-0-1","slot":"gpu-0","path":"fake","index":0,"start":0,"end":0,"frames":0,"bytes":0,"timescale":0,"firstPts":0,"endPts":0,"dropped":0,"initLength":10,"codecHash":"","kbps":0,"timing":{"queue":0,"open":0,"seek":0,"setup":0,"first":0,"process":0,"mux":0,"total":20}}
+Live-Worker-Init-Length: 10
+Live-Worker-Codec: c0dec
+Live-Worker-Slot: gpu-0
+Live-Worker-Attempts: 1
+INIT-gpu-0FRAG
+== subtitles
+200
+Content-Type: text/vtt
+Live-Worker-Attempts: 1
+WEBVTT
+== a relative path
+400
+Content-Type: application/json
+{"error":"bad request: path \"movies/a.mkv\" is not absolute","class":"bad-request"}
+== an unclean path
+400
+Content-Type: application/json
+{"error":"bad request: path \"{media}/./a.mkv\" is not clean","class":"bad-request"}
+== a path with a bar
+400
+Content-Type: application/json
+{"error":"bad request: path \"{media}/a|b.mkv\" holds a character a source cannot have","class":"bad-request"}
+== a path outside the roots
+400
+Content-Type: application/json
+{"error":"bad request: not a file under the media roots: \"{other}/elsewhere.mkv\"","class":"bad-request"}
+== a link that leads out
+400
+Content-Type: application/json
+{"error":"bad request: not a file under the media roots: \"{media}/out.mkv\"","class":"bad-request"}
+== a folder
+400
+Content-Type: application/json
+{"error":"bad request: not a file under the media roots: \"{media}/folder.mkv\" is no regular file","class":"bad-request"}
+== a missing file
+422
+Content-Type: application/json
+{"error":"lstat {media}/gone.mkv: no such file or directory","class":"source","scope":"source"}
+log: supervisor: segment video: source after 0 attempt(s): lstat {media}/gone.mkv: no such file or directory
+== subtitles of a missing file
+422
+Content-Type: application/json
+{"error":"lstat {media}/gone.mkv: no such file or directory","class":"source","scope":"source"}
+log: supervisor: subtitle subtitle: source after 0 attempt(s): lstat {media}/gone.mkv: no such file or directory
+== subtitles of a path outside
+400
+Content-Type: application/json
+{"error":"bad request: not a file under the media roots: \"{other}/elsewhere.mkv\"","class":"bad-request"}
+== a rendition that is no playlist
+400
+Content-Type: application/json
+{"error":"bad request: source rendition \"{media}/a.mkv\" is no media playlist (.m3u8)","class":"bad-request"}
+== an unknown field
+400
+Content-Type: application/json
+{"error":"bad request: json: unknown field \"name\"","class":"bad-request"}
+== no source
+400
+Content-Type: application/json
+{"error":"bad request: source: path or rendition missing","class":"bad-request"}
+== a segment that fails
+422
+Content-Type: application/json
+Live-Worker-Attempts: 1
+{"error":"decode: invalid data","class":"source","scope":"segment"}
+log: supervisor: segment video: source after 1 attempt(s): decode: invalid data
+== a segment that failed a moment ago
+422
+Content-Type: application/json
+{"error":"failed a moment ago: decode: invalid data","class":"source","scope":"segment"}
+log: supervisor: segment video: source after 0 attempt(s): failed a moment ago: decode: invalid data
+== status
+200
+Content-Type: application/json
+{"ready":true,"lanes":[{"name":"gpu","slots":1,"queued":0,"prefetchReserve":0,"workers":[{"id":"gpu-0","state":"idle","restarts":0,"backend":"fake","ffmpeg":"test","lastSource":"{media}/bad.mkv"}]},{"name":"cpu","slots":0,"queued":0,"prefetchReserve":0,"workers":null}],"openCircuits":null,"flights":0}
+== ready
+200
+Content-Type: application/json
+{"ready":true}
+== alive
+200
+Content-Type: application/json
+{"ok":true}
