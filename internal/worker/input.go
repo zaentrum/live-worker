@@ -66,6 +66,9 @@ type input struct {
 	// holed: the input was read by the picture's index, so the demuxer's index
 	// of the audio covers only what was read, with holes between.
 	holed bool
+	// sound is set while a sound job reads the input: a read that fails is
+	// then an error (see next). nil: it ends the input, as its end does.
+	sound *soundRead
 }
 
 // timelineOf is what a job needs to write on its source rendition's own
@@ -291,7 +294,7 @@ func shortURL(u string) string {
 // picture), or the n-th audio or subtitle stream.
 func (in *input) pick(kind astiav.MediaType, n int) error {
 	in.drop()
-	in.stream = nil
+	in.stream, in.sound = nil, nil
 	for _, s := range in.fc.Streams() {
 		s.SetDiscard(astiav.DiscardAll)
 	}
@@ -458,6 +461,7 @@ func (w *worker) reopen(j *jobState, in *input, src api.Source, stream int) (*in
 		return in, err
 	}
 	fresh.rateNum, fresh.rateDen = in.rateNum, in.rateDen
+	fresh.listen(in.sound)
 	j.unwatch(in.ii)
 	in.close()
 	j.progress()
@@ -541,6 +545,9 @@ func (in *input) seekByPicture(ctx context.Context, j *jobState, picture *astiav
 	in.drop()
 	in.holed = true
 	ts := toTB(from-margin, picture.TimeBase())
+	if in.sound != nil {
+		in.sound.at = from - margin
+	}
 	if first, _, ok := ffx.IndexEnds(picture); ok && ts <= first {
 		ts, atStart = first, true
 	}
@@ -573,9 +580,12 @@ func (in *input) holdFrom(ctx context.Context, j *jobState, from float64) (bool,
 		if err := j.check(ctx); err != nil {
 			return false, err
 		}
-		if err := in.fc.ReadFrame(pkt); err != nil {
+		if err := in.next(pkt); err != nil {
 			if r := j.abortReason(); r != "" {
 				return false, errAborted{r}
+			}
+			if errors.As(err, new(readError)) {
+				return false, err
 			}
 			in.heldErr = err
 			return found, nil
@@ -615,7 +625,7 @@ func (in *input) readFrame(pkt *astiav.Packet) error {
 	if in.heldErr != nil {
 		return in.heldErr
 	}
-	return in.fc.ReadFrame(pkt)
+	return in.next(pkt)
 }
 
 // drop frees what a seek held.
@@ -848,6 +858,9 @@ func (w *worker) decodeLoop(ctx context.Context, j *jobState, in *input, d *deco
 		if rerr != nil && !errors.Is(rerr, astiav.ErrEof) {
 			if r := j.abortReason(); r != "" {
 				return false, errAborted{r}
+			}
+			if errors.As(rerr, new(readError)) {
+				return false, rerr
 			}
 			if packets == 0 {
 				return false, srcErr("read: %v", rerr)

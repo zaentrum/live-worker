@@ -25,8 +25,9 @@ type job struct {
 	priority string
 	deadline time.Time
 	// body is the request for a worker process, with remaining as its
-	// deadline.
-	body func(remaining time.Duration) []byte
+	// deadline, and for a sound job's last try the spot to answer with
+	// silence (api.Request.SilenceAt).
+	body func(remaining time.Duration, silenceAt *int64) []byte
 }
 
 // result is a job's answer.
@@ -190,6 +191,7 @@ func (s *Supervisor) run(fctx context.Context, j *job) *result {
 		}
 	}()
 	running, launched := 0, 0
+	var unread []int64 // where tries could not read the source
 	start := func(c *child, hedged bool) {
 		tried[c] = true
 		launched++
@@ -207,7 +209,11 @@ func (s *Supervisor) run(fctx context.Context, j *job) *result {
 		s.mu.Unlock()
 		// The worker's own deadline a little earlier, so it answers 504
 		// itself (and lets go of the job) before the attempt is given up on.
-		body := j.body(at - min(250*time.Millisecond, at/10))
+		var silenceAt *int64
+		if launched > 1 && launched == s.cfg.Attempts {
+			silenceAt = sameSpot(unread, launched-1)
+		}
+		body := j.body(at-min(250*time.Millisecond, at/10), silenceAt)
 		go func() {
 			if cl == nil {
 				a.err = errors.New("the process went away")
@@ -272,6 +278,9 @@ func (s *Supervisor) run(fctx context.Context, j *job) *result {
 				return s.success(j, o.reply, launched, t0)
 			}
 			last = o
+			if o.errBody.ReadAt != nil {
+				unread = append(unread, *o.errBody.ReadAt)
+			}
 			if !o.retryable {
 				if running > 0 {
 					continue // a twin may still make it
@@ -296,6 +305,20 @@ func (s *Supervisor) run(fctx context.Context, j *job) *result {
 		}
 	}
 	return s.failed(last, launched)
+}
+
+// sameSpot is the spot all of a job's tries failed to read its source at, nil
+// when not all of them did, or not at one spot.
+func sameSpot(unread []int64, tries int) *int64 {
+	if len(unread) != tries {
+		return nil
+	}
+	for _, at := range unread[1:] {
+		if !api.SameSpot(unread[0], at) {
+			return nil
+		}
+	}
+	return &unread[0]
 }
 
 // settle classifies an attempt and gives its worker process back: free
@@ -382,7 +405,7 @@ func (s *Supervisor) failed(o outcome, attempts int) *result {
 		class = api.ClassDeadline
 	}
 	body := o.errBody
-	body.Class = class
+	body.Class, body.ReadAt = class, nil
 	if body.Error == "" {
 		body.Error = class
 	}

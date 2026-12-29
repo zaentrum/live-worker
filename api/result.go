@@ -128,6 +128,9 @@ type ErrorBody struct {
 	// RetryAfterMs is when to try again (busy, circuit), also sent as
 	// Retry-After in seconds.
 	RetryAfterMs int `json:"retryAfterMs,omitempty"`
+	// ReadAt, from a worker process to its supervisor, is the byte of the
+	// source a sound job could not read.
+	ReadAt *int64 `json:"readAt,omitempty"`
 }
 
 // Status is the HTTP status of a class.

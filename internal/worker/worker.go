@@ -289,7 +289,11 @@ func (w *worker) fail(rw http.ResponseWriter, id string, err error) {
 	if class == api.ClassStorage {
 		msg = paths.ErrAway.Error()
 	}
-	writeJSON(rw, status, api.ErrorBody{Error: msg, Class: class, Scope: scope, Job: id})
+	body := api.ErrorBody{Error: msg, Class: class, Scope: scope, Job: id}
+	if re := (readError{}); class == api.ClassInternal && errors.As(err, &re) {
+		body.ReadAt = &re.at
+	}
+	writeJSON(rw, status, body)
 }
 
 // admit waits for a job slot until the job's deadline.

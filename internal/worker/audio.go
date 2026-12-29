@@ -119,10 +119,13 @@ func (w *worker) runAudio(ctx context.Context, j *jobState, req api.Request, sp 
 	}
 	a.in = in
 	a.originSa = int64(math.Round(in.origin * media.AudioRate))
+	sound := &soundRead{silenceAt: req.SilenceAt, at: max(0, from) + in.origin - pictureMargins[0], end: to + in.origin}
+	in.listen(sound)
 	ok := false
 	defer func() {
 		j.unwatch(in.ii)
-		if in.key != "" && ok {
+		// An input read past a spot it cannot read is not kept.
+		if in.key != "" && ok && !sound.silenced {
 			w.inputs.put(in)
 		} else {
 			in.close()
@@ -198,6 +201,12 @@ func (w *worker) runAudio(ctx context.Context, j *jobState, req api.Request, sp 
 	res.Timing = a.timing
 	if a.gaps > 0 {
 		res.Note = fmt.Sprintf("%d timestamp gaps filled with silence", a.gaps)
+	}
+	if sound.silenced {
+		if res.Note != "" {
+			res.Note += "; "
+		}
+		res.Note += fmt.Sprintf("the source could not be read at byte %d on any try: what could not be read is silence", *req.SilenceAt)
 	}
 	return &output{init: init, frag: frag, res: res}, nil
 }

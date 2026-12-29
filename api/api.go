@@ -154,7 +154,16 @@ type Request struct {
 	// worker's default).
 	DeadlineMs int    `json:"deadlineMs,omitempty"`
 	Limits     Limits `json:"limits,omitempty"`
+	// SilenceAt is the supervisor's, on a sound job's last try, and ignored
+	// from a caller: every earlier try failed to read the source at this byte
+	// (ErrorBody.ReadAt), so what cannot be read there is silence.
+	SilenceAt *int64 `json:"silenceAt,omitempty"`
 }
+
+// SameSpot says whether two reads that failed, at the bytes a and b, failed at
+// one spot of the source. How far a read gets before it fails depends on what
+// was read ahead, so the two need not be the same byte.
+func SameSpot(a, b int64) bool { return max(a-b, b-a) <= 256<<10 }
 
 // Kinds of request.
 const (
