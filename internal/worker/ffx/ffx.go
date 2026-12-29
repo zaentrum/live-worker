@@ -65,6 +65,14 @@ static int ffx_frame_range(AVFrame *f) { return f->color_range; }
 static const char *ffx_version(void) { return av_version_info(); }
 static int ffx_copy_props(AVFrame *dst, const AVFrame *src) { return av_frame_copy_props(dst, src); }
 static int ffx_opt_set(void *obj, const char *k, const char *v) { return av_opt_set(obj, k, v, AV_OPT_SEARCH_CHILDREN); }
+static int ffx_io_error(AVFormatContext *c, int64_t *pos) {
+	if (!c->pb || !c->pb->error) return 0;
+	int err = c->pb->error;
+	*pos = c->pb->pos;
+	c->pb->error = 0;
+	c->pb->eof_reached = 0;
+	return err;
+}
 static int ffx_index_at(AVStream *s, int64_t ts, int64_t *out) {
 	const AVIndexEntry *e = avformat_index_get_entry_from_timestamp(s, ts, AVSEEK_FLAG_BACKWARD);
 	if (!e) return 0;
@@ -245,4 +253,13 @@ func Version() string { return C.GoString(C.ffx_version()) }
 // the pixels.
 func CopyProps(dst, src *astiav.Frame) error {
 	return cerr(C.ffx_copy_props((*C.AVFrame)(dst.UnsafePointer()), (*C.AVFrame)(src.UnsafePointer())), "copy frame properties")
+}
+
+// TakeIOError is the error a read of the input's bytes met (0: none), and the
+// byte it met it at. It is cleared, so the input can be read on; the demuxers
+// do not say by themselves that a read failed rather than the file ended.
+func TakeIOError(fc *astiav.FormatContext) (code int, pos int64) {
+	var p C.int64_t
+	code = int(C.ffx_io_error((*C.AVFormatContext)(ptr(fc)), &p))
+	return code, int64(p)
 }

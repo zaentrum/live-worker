@@ -27,6 +27,10 @@ import (
 // what they check of the fragments is what the GPU path must give too.
 
 func TestMain(m *testing.M) {
+	if os.Getenv(failingSlotEnv) != "" {
+		failingSlot()
+		return
+	}
 	setupFFmpegLog("quiet")
 	os.Exit(m.Run())
 }

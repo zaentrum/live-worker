@@ -165,6 +165,12 @@ A failure answers `api.ErrorBody` as JSON (`error`, `class`, `scope`,
 Retries across worker processes happen inside the supervisor; what is
 answered has had them.
 
+A read of a **sound** segment's source that fails is such a failure, not the
+file's end: a track that ends early is padded with silence, a read that fails is
+tried again. When every try fails at one spot, the source is damaged there: the
+last try reads on past it, answers 200 with silence for what it could not read,
+and says so in the result's `note`.
+
 ### Media roots
 
 With **one root** it has to be there at the start, and a source under it is

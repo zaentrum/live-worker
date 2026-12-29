@@ -249,9 +249,10 @@ func (s *Supervisor) handleJob(rw http.ResponseWriter, r *http.Request, kind str
 	}
 	j := &job{kind: kind, path: "/v1/" + kind, track: req.Track, lane: s.laneFor(req.Track), source: req.Source.Key(),
 		asked: cmp.Or(name, req.Source.Key()), key: req.Key(kind), priority: req.Priority, deadline: deadline}
-	j.body = func(remaining time.Duration) []byte {
+	j.body = func(remaining time.Duration, silenceAt *int64) []byte {
 		q := req
 		q.DeadlineMs = max(1, int(remaining.Milliseconds()))
+		q.SilenceAt = silenceAt
 		b, _ := json.Marshal(q)
 		return b
 	}
@@ -285,7 +286,7 @@ func (s *Supervisor) handleSubtitle(rw http.ResponseWriter, r *http.Request) {
 	j := &job{kind: api.KindSubtitle, path: "/v1/subtitle", track: "subtitle", lane: s.laneFor("subtitle"),
 		source: req.Source.Path, asked: cmp.Or(name, req.Source.Path), key: req.Key(), priority: api.PriorityPlayhead,
 		deadline: deadline}
-	j.body = func(remaining time.Duration) []byte {
+	j.body = func(remaining time.Duration, _ *int64) []byte {
 		q := req
 		q.DeadlineMs = max(1, int(remaining.Milliseconds()))
 		b, _ := json.Marshal(q)
