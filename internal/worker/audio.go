@@ -119,7 +119,7 @@ func (w *worker) runAudio(ctx context.Context, j *jobState, req api.Request, sp 
 	}
 	a.in = in
 	a.originSa = int64(math.Round(in.origin * media.AudioRate))
-	sound := &soundRead{silenceAt: req.SilenceAt, at: max(0, from) + in.origin - pictureMargins[0], end: to + in.origin}
+	sound := &soundRead{silenceAt: req.SilenceAt, at: max(0, from) + in.origin - pictureMargins[0], end: to + in.origin, path: req.Source.Path}
 	in.listen(sound)
 	ok := false
 	defer func() {

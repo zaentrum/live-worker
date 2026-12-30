@@ -347,7 +347,8 @@ func TestASoundReadThatFailsIsAFailedJob(t *testing.T) {
 }
 
 // Without an index there is no getting past a spot: what lies behind it fails,
-// rather than being answered with silence, and takes nothing else with it.
+// rather than being answered with silence. Those failures count against the
+// source, as a storage's would.
 func TestASoundSpotOfAFileWithNoIndexIsNotSilenceForAllThatFollows(t *testing.T) {
 	path := writeSeekFile(t, t.TempDir(), "f", seekSpec{seconds: soundSeconds, picture: true, padding: 4000, noIndex: true,
 		audio: []seekTrack{{clip: "sdr.mp4"}}})
@@ -356,7 +357,10 @@ func TestASoundSpotOfAFileWithNoIndexIsNotSilenceForAllThatFollows(t *testing.T)
 		t.Fatal(err)
 	}
 	c := supervised(t, readFault{Path: path, At: st.Size() * 9 / soundSeconds, Size: 4 << 10})
-	for _, start := range []float64{12, 18, 24, 36} {
+	if s := silent(t, sound(t, c, path, 0)); s != 0 {
+		t.Errorf("the segment before the spot: %.2f s silent", s)
+	}
+	for _, start := range []float64{12, 18, 24} {
 		o, err := trySound(c, path, start)
 		if client.ClassOf(err) != api.ClassInternal {
 			silence := -1.0
@@ -366,26 +370,32 @@ func TestASoundSpotOfAFileWithNoIndexIsNotSilenceForAllThatFollows(t *testing.T)
 			t.Errorf("segment at %v s: %v, %.2f s silent; want a failure", start, err, silence)
 		}
 	}
-	// Four failures, and no circuit is open for the good part.
-	if s := silent(t, sound(t, c, path, 0)); s != 0 {
-		t.Errorf("the segment before the spot: %.2f s silent", s)
+	if _, err := trySound(c, path, 36); client.ClassOf(err) != api.ClassCircuit {
+		t.Errorf("after three failed segments: %v, want the circuit open", err)
 	}
 }
 
-// A damaged index at the file's end takes no sound: every segment, the last
-// included, is made at the first try and whole.
+// A damaged index at the file's end takes no sound, however far the track ends
+// before the picture: every segment is made at the first try, as from a whole
+// file.
 func TestASoundFileWithADamagedIndexIsWhole(t *testing.T) {
-	path, _ := soundFile(t, 0, 0)
-	b, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cues := int64(bytes.LastIndex(b, []byte{0x1C, 0x53, 0xBB, 0x6B}))
-	c := supervised(t, readFault{Path: path, At: cues + 20, Size: int64(len(b))})
-	for _, start := range []float64{0, 18, soundSeconds - 6, 18} {
-		got := sound(t, c, path, start)
-		if s := silent(t, got); s != 0 || got.Attempts != 1 || got.Result.Note != "" {
-			t.Errorf("segment at %v s: %.2f s silent, %d attempts, note %q", start, s, got.Attempts, got.Result.Note)
+	for _, short := range []float64{0, 0.6, 3} {
+		path, _ := soundFile(t, soundSeconds-short, 0)
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cues := int64(bytes.LastIndex(b, []byte{0x1C, 0x53, 0xBB, 0x6B}))
+		c := supervised(t, readFault{Path: path, At: cues, Size: int64(len(b))})
+		for _, start := range []float64{0, 18, soundSeconds - 6, 18} {
+			want := 0.0
+			if start == soundSeconds-6 {
+				want = short
+			}
+			got := sound(t, c, path, start)
+			if s := silent(t, got); math.Abs(s-want) > 0.1 || got.Attempts != 1 || got.Result.Note != "" {
+				t.Errorf("sound %v s short, segment at %v s: %.2f s silent, %d attempts, note %q", short, start, s, got.Attempts, got.Result.Note)
+			}
 		}
 	}
 }

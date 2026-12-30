@@ -2,11 +2,13 @@ package worker
 
 import (
 	"fmt"
+	"os"
 	"strings"
 
 	"github.com/asticode/go-astiav"
 
 	"github.com/zaentrum/live-worker/api"
+	"github.com/zaentrum/live-worker/internal/mkvsub"
 	"github.com/zaentrum/live-worker/internal/worker/ffx"
 )
 
@@ -47,11 +49,28 @@ type soundRead struct {
 	// silenced: the job read on past the spot.
 	silenced bool
 	skips    int
+	// path is the file read ("": a rendition).
+	path string
 }
 
-// tailSlack: sound read to within this of the file's end is all of it, in
-// seconds.
-const tailSlack = 0.25
+// behindMedia says whether a read that failed at at was of a Matroska file's
+// index or what follows it: all of the media lies before.
+func (s *soundRead) behindMedia(at int64) bool {
+	if s.path == "" {
+		return false
+	}
+	f, err := os.Open(s.path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	index, ok := mkvsub.IndexBehindMedia(f, st.Size())
+	return ok && at >= index
+}
 
 // maxSkips bounds the failed reads one job reads on from.
 const maxSkips = 1000
@@ -96,15 +115,11 @@ func (in *input) next(pkt *astiav.Packet) error {
 				return s.spot
 			}
 		}
-		// What a seek met: a Matroska file's index that cannot be read.
-		if _, failed := in.failedRead(); failed {
-			in.badIndex = true
-		}
+		ffx.TakeIOError(in.fc) // what a seek met
 		err := in.fc.ReadFrame(pkt)
 		e, failed := in.failedRead()
-		// A damaged index lies behind the media: a read that fails there, with
-		// the sound read up to the file's end, takes nothing of it.
-		if failed && in.badIndex && in.duration > 0 && s.at >= in.origin+in.duration-tailSlack {
+		// Behind the media a failed read takes nothing of the sound.
+		if failed && s.behindMedia(e.at) {
 			failed = false
 			if err != nil {
 				err = astiav.ErrEof
