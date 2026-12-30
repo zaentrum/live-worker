@@ -119,7 +119,14 @@ func (w *worker) runAudio(ctx context.Context, j *jobState, req api.Request, sp 
 	}
 	a.in = in
 	a.originSa = int64(math.Round(in.origin * media.AudioRate))
-	sound := &soundRead{silenceAt: req.SilenceAt, at: max(0, from) + in.origin - pictureMargins[0], end: to + in.origin, path: req.Source.Path}
+	// What is opened here beside the libraries is the file the path check
+	// resolves the source to; "" (a rendition, or gone meanwhile) opens none,
+	// and every failed read then counts.
+	path, err := w.roots.Check(ctx, req.Source.Path)
+	if err != nil {
+		path = ""
+	}
+	sound := &soundRead{silenceAt: req.SilenceAt, at: max(0, from) + in.origin - pictureMargins[0], end: to + in.origin, path: path}
 	in.listen(sound)
 	ok := false
 	defer func() {
