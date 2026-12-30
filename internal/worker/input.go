@@ -69,6 +69,8 @@ type input struct {
 	// sound is set while a sound job reads the input: a read that fails is
 	// then an error (see next). nil: it ends the input, as its end does.
 	sound *soundRead
+	// badIndex: a seek of a sound job met a read that failed.
+	badIndex bool
 }
 
 // timelineOf is what a job needs to write on its source rendition's own

@@ -206,7 +206,7 @@ func (w *worker) runAudio(ctx context.Context, j *jobState, req api.Request, sp 
 		if res.Note != "" {
 			res.Note += "; "
 		}
-		res.Note += fmt.Sprintf("the source could not be read at byte %d on any try: what could not be read is silence", *req.SilenceAt)
+		res.Note += fmt.Sprintf("the source could not be read at byte %d on any try: silence for it, up to where reading could go on (in a Matroska file the next place its index names, which can be seconds later)", *req.SilenceAt)
 	}
 	return &output{init: init, frag: frag, res: res}, nil
 }
