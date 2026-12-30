@@ -169,7 +169,10 @@ A read of a **sound** segment's source that fails is such a failure, not the
 file's end: a track that ends early is padded with silence, a read that fails is
 tried again. When every try fails at one spot, the source is damaged there: the
 last try reads on past it, answers 200 with silence for what it could not read,
-and says so in the result's `note`.
+and says so in the result's `note`. In a Matroska file reading goes on at the
+next place its index names, so the silence can be seconds longer than the spot;
+without an index, what lies behind the spot fails (502). With
+`LIVE_WORKER_ATTEMPTS=1` there is no second try, and no silence.
 
 ### Media roots
 

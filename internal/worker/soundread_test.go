@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -120,17 +121,21 @@ func failingSlot() {
 }
 
 // supervised is a supervisor of one failing slot over the file's folder.
-func supervised(t *testing.T, fault readFault) *client.Client {
+func supervised(t *testing.T, fault readFault, tweak ...func(*supervisor.Config)) *client.Client {
 	t.Helper()
 	b, err := json.Marshal(fault)
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, err := supervisor.New(supervisor.Config{
+	cfg := supervisor.Config{
 		MediaRoots: []string{filepath.Dir(fault.Path)}, CPUSlots: 1, HW: "none",
 		SlotBin: os.Args[0], SlotEnv: []string{failingSlotEnv + "=" + string(b)}, Log: io.Discard,
 		Deadline: 2 * time.Minute, AttemptTimeout: time.Minute, ShutdownGrace: time.Second,
-	})
+	}
+	for _, f := range tweak {
+		f(&cfg)
+	}
+	s, err := supervisor.New(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -167,14 +172,18 @@ func soundFile(t *testing.T, soundTo, at float64) (path string, offset int64) {
 // sound is the 6-s audio segment from start.
 func sound(t *testing.T, c *client.Client, path string, start float64) *client.Output {
 	t.Helper()
-	o, err := c.Segment(context.Background(), api.Request{Source: api.Source{Path: path}, Track: api.TrackAudio,
-		Audio:      &api.Audio{BitrateKbps: 128},
-		Segment:    &api.Segment{Index: int(start / 6), Start: start, End: start + 6},
-		DeadlineMs: 120000})
+	o, err := trySound(c, path, start)
 	if err != nil {
 		t.Fatalf("segment at %v s: %v", start, err)
 	}
 	return o
+}
+
+func trySound(c *client.Client, path string, start float64) (*client.Output, error) {
+	return c.Segment(context.Background(), api.Request{Source: api.Source{Path: path}, Track: api.TrackAudio,
+		Audio:      &api.Audio{BitrateKbps: 128},
+		Segment:    &api.Segment{Index: int(start / 6), Start: start, End: start + 6},
+		DeadlineMs: 120000})
 }
 
 // levels is the loudest sample of every decoded AAC frame of a segment.
@@ -334,5 +343,85 @@ func TestASoundReadThatFailsIsAFailedJob(t *testing.T) {
 		if !errors.As(err, &e) || e.Class() != api.ClassInternal || !api.Retryable(e.Class()) {
 			t.Errorf("silence at %v: %v", silenceAt, err)
 		}
+	}
+}
+
+// Without an index there is no getting past a spot: what lies behind it fails,
+// rather than being answered with silence, and takes nothing else with it.
+func TestASoundSpotOfAFileWithNoIndexIsNotSilenceForAllThatFollows(t *testing.T) {
+	path := writeSeekFile(t, t.TempDir(), "f", seekSpec{seconds: soundSeconds, picture: true, padding: 4000, noIndex: true,
+		audio: []seekTrack{{clip: "sdr.mp4"}}})
+	st, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := supervised(t, readFault{Path: path, At: st.Size() * 9 / soundSeconds, Size: 4 << 10})
+	for _, start := range []float64{12, 18, 24, 36} {
+		o, err := trySound(c, path, start)
+		if client.ClassOf(err) != api.ClassInternal {
+			silence := -1.0
+			if err == nil {
+				silence = silent(t, o)
+			}
+			t.Errorf("segment at %v s: %v, %.2f s silent; want a failure", start, err, silence)
+		}
+	}
+	// Four failures, and no circuit is open for the good part.
+	if s := silent(t, sound(t, c, path, 0)); s != 0 {
+		t.Errorf("the segment before the spot: %.2f s silent", s)
+	}
+}
+
+// A damaged index at the file's end takes no sound: every segment, the last
+// included, is made at the first try and whole.
+func TestASoundFileWithADamagedIndexIsWhole(t *testing.T) {
+	path, _ := soundFile(t, 0, 0)
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cues := int64(bytes.LastIndex(b, []byte{0x1C, 0x53, 0xBB, 0x6B}))
+	c := supervised(t, readFault{Path: path, At: cues + 20, Size: int64(len(b))})
+	for _, start := range []float64{0, 18, soundSeconds - 6, 18} {
+		got := sound(t, c, path, start)
+		if s := silent(t, got); s != 0 || got.Attempts != 1 || got.Result.Note != "" {
+			t.Errorf("segment at %v s: %.2f s silent, %d attempts, note %q", start, s, got.Attempts, got.Result.Note)
+		}
+	}
+}
+
+// Where the index names places far apart, the silence can reach beyond the
+// spot, and the note says so.
+func TestASoundSpotBetweenFarIndexEntriesIsSaid(t *testing.T) {
+	path := writeSeekFile(t, t.TempDir(), "f", seekSpec{seconds: soundSeconds,
+		audio: []seekTrack{{clip: "sdr.mp4", listed: true}}})
+	st, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := supervised(t, readFault{Path: path, At: st.Size() * 18 / soundSeconds, Size: 4 << 10})
+	got := sound(t, c, path, 18)
+	if s := silent(t, got); s == 0 || !strings.Contains(got.Result.Note, "can be seconds later") {
+		t.Errorf("%.2f s silent, note %q", s, got.Result.Note)
+	}
+	for _, start := range []float64{6, 30} {
+		if s := silent(t, sound(t, c, path, start)); s != 0 {
+			t.Errorf("segment at %v s: %.2f s silent", start, s)
+		}
+	}
+}
+
+// A hedge does not take a sound job's last try, which alone may answer silence;
+// with one try there is none that may.
+func TestASoundSpotIsSilenceWithHedging(t *testing.T) {
+	path, at := soundFile(t, 0, 21)
+	fault := readFault{Path: path, At: at, Size: 4 << 10}
+	c := supervised(t, fault, func(c *supervisor.Config) { c.CPUSlots, c.Attempts, c.HedgeAfter = 2, 2, time.Nanosecond })
+	if got := sound(t, c, path, 18); got.Result.Note == "" {
+		t.Errorf("no note after %d attempts", got.Attempts)
+	}
+	c = supervised(t, fault, func(c *supervisor.Config) { c.Attempts = 1 })
+	if _, err := trySound(c, path, 18); client.ClassOf(err) != api.ClassInternal {
+		t.Errorf("one attempt: %v", err)
 	}
 }

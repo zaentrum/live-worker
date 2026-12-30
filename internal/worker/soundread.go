@@ -14,7 +14,11 @@ import (
 // ends early is padded with silence, audio that could not be read is not. The
 // job fails, and the supervisor tries it again. When every try fails at one
 // spot, the source is damaged there: the last try reads on past it, and what it
-// could not read is silence.
+// could not read is silence. Where it cannot get past (a Matroska file with no
+// index), it fails: silence for all that follows is never answered.
+//
+// Only what reading the sound meets counts. A seek that fails is answered by
+// the seek's caller, which then reads.
 
 // readError is a sound job's read that failed, at the byte at.
 type readError struct {
@@ -35,23 +39,25 @@ type soundRead struct {
 	// past: the spot was met and no audio read since; step is how far the
 	// next seek past it goes; seek says one is due.
 	past, seek bool
-	step       float64
+	// spot is the failed read being got past; resumed: a seek past it was
+	// possible.
+	spot    readError
+	resumed bool
+	step    float64
 	// silenced: the job read on past the spot.
 	silenced bool
 	skips    int
 }
 
+// tailSlack: sound read to within this of the file's end is all of it, in
+// seconds.
+const tailSlack = 0.25
+
 // maxSkips bounds the failed reads one job reads on from.
 const maxSkips = 1000
 
-// listen has the input's failed reads reported to s from here on; what opening
-// the input met is left to the open.
-func (in *input) listen(s *soundRead) {
-	in.sound = s
-	if s != nil {
-		ffx.TakeIOError(in.fc)
-	}
-}
+// listen has the input's failed reads reported to s from here on.
+func (in *input) listen(s *soundRead) { in.sound = s }
 
 // failedRead is the read that failed since it was last asked, if one did.
 func (in *input) failedRead() (readError, bool) {
@@ -60,9 +66,12 @@ func (in *input) failedRead() (readError, bool) {
 }
 
 // skip says whether the job reads on from a read that failed at at.
-func (s *soundRead) skip(at int64) bool {
-	if s.silenceAt == nil || s.skips >= maxSkips || !(s.past || api.SameSpot(*s.silenceAt, at)) {
+func (s *soundRead) skip(e readError) bool {
+	if s.silenceAt == nil || s.skips >= maxSkips || !(s.past || api.SameSpot(*s.silenceAt, e.at)) {
 		return false
+	}
+	if !s.past {
+		s.spot, s.resumed = e, false
 	}
 	s.skips++
 	s.past, s.silenced = true, true
@@ -78,17 +87,31 @@ func (in *input) next(pkt *astiav.Packet) error {
 	for {
 		if s.seek {
 			s.seek = false
-			if !in.seekPast() {
+			switch {
+			case in.seekPast():
+				s.resumed = true
+			case s.resumed: // the index leads on, but not within the job
 				return astiav.ErrEof
+			default:
+				return s.spot
 			}
 		}
-		// What a seek could not read.
-		if e, failed := in.failedRead(); failed && !s.skip(e.at) {
-			return e
+		// What a seek met: a Matroska file's index that cannot be read.
+		if _, failed := in.failedRead(); failed {
+			in.badIndex = true
 		}
 		err := in.fc.ReadFrame(pkt)
-		if e, failed := in.failedRead(); failed {
-			if !s.skip(e.at) {
+		e, failed := in.failedRead()
+		// A damaged index lies behind the media: a read that fails there, with
+		// the sound read up to the file's end, takes nothing of it.
+		if failed && in.badIndex && in.duration > 0 && s.at >= in.origin+in.duration-tailSlack {
+			failed = false
+			if err != nil {
+				err = astiav.ErrEof
+			}
+		}
+		if failed {
+			if !s.skip(e) {
 				pkt.Unref()
 				return e
 			}
@@ -131,6 +154,5 @@ func (in *input) seekPast() bool {
 		if err == nil {
 			return true
 		}
-		in.failedRead()
 	}
 }
