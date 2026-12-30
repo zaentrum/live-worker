@@ -322,46 +322,62 @@ func (f *File) seekHead(b []byte, add func(id uint32, at int64)) error {
 	})
 }
 
-// IndexBehindMedia is the byte the index (Cues) of the Matroska file r starts
-// at, when that lies behind the media: by its SeekHead, else by walking the
-// headers of the Clusters up to it. The index itself is not read.
-func IndexBehindMedia(r io.ReaderAt, size int64, o Options) (int64, bool) {
+// IndexBehindMedia looks for the index (Cues) of the Matroska file r behind
+// its media: by its SeekHead, else by walking the headers of the Clusters, as
+// far as the byte until and no further. The index itself is not read.
+//
+// whole: the answer is the file's: the index starts at index, or (0) there is
+// none behind the media. Else next, when set, is where the walk passed until:
+// no index starts before it, and a later search goes on from there (from; 0:
+// from the start). Neither: the search failed, which says nothing.
+func IndexBehindMedia(r io.ReaderAt, size, from, until int64, o Options) (index, next int64, whole bool) {
 	f := &File{r: r, size: size, o: o}
 	if f.open() != nil {
-		return 0, false
+		return 0, 0, false
 	}
-	cues, media := int64(0), int64(0)
-	pos := f.segment
-	for n := 0; pos < f.segmentEnd && n < maxWalk; n++ {
+	cues, media, pos := int64(0), from > 0, f.segment
+	if media {
+		pos = from
+	}
+	for n := 0; pos < f.segmentEnd; n++ {
+		if media && pos > until {
+			return 0, pos, false
+		}
+		if n >= maxWalk || !media && n >= maxTopLevel {
+			return 0, 0, false
+		}
 		h, err := f.header(pos)
-		if err != nil || media == 0 && n >= maxTopLevel {
-			break
+		if err != nil {
+			return 0, 0, false
 		}
-		if media == 0 && h.id == idCluster {
-			if cues != 0 {
-				return cues, cues > pos
+		if !media && h.id == idCluster {
+			if cues > pos {
+				return cues, 0, true
 			}
-			media = pos
+			if cues != 0 { // in front of the media
+				return 0, 0, true
+			}
+			media = true
 		}
-		if media != 0 && h.id == idCues {
-			return pos, true
+		if media && h.id == idCues {
+			return pos, 0, true
 		}
 		if h.size < 0 || h.size > f.segmentEnd {
-			break
+			return 0, 0, false
 		}
-		if media == 0 && h.id == idSeekHead {
+		if !media && h.id == idSeekHead {
 			b, err := f.payload(pos, h, maxSmall)
 			if err != nil || f.seekHead(b, func(id uint32, at int64) {
 				if id == idCues {
 					cues = at
 				}
 			}) != nil {
-				break
+				return 0, 0, false
 			}
 		}
 		pos += int64(h.hlen) + h.size
 	}
-	return 0, false
+	return 0, 0, true
 }
 
 // epoch is what DateUTC counts its nanoseconds from.

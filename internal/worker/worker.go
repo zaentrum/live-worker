@@ -110,6 +110,7 @@ type worker struct {
 	renditions seg.Cache
 	inputs     inputPool
 	decoders   decoderPool
+	indexes    indexCache
 	reg        *registry
 	slots      chan struct{}
 	waiting    atomic.Int64
