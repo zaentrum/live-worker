@@ -129,7 +129,7 @@ func (w *worker) runAudio(ctx context.Context, j *jobState, req api.Request, sp 
 		path = ""
 	}
 	sound := &soundRead{silenceAt: req.SilenceAt, at: max(0, from) + in.origin - pictureMargins[0], end: to + in.origin, path: path,
-		walk: mkvsub.Options{Check: func() error { return j.check(ctx) }, Progress: j.progress}}
+		indexes: &w.indexes, walk: mkvsub.Options{Check: func() error { return j.check(ctx) }, Progress: j.progress}}
 	in.listen(sound)
 	ok := false
 	defer func() {

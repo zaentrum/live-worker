@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 
 	"github.com/asticode/go-astiav"
 
@@ -56,9 +57,13 @@ type soundRead struct {
 	// walk is how the file's index is looked for: what ends the looking, and
 	// what it tells of its reads.
 	walk mkvsub.Options
-	// index is where the index behind the media starts, once looked for
-	// (0: there is none).
+	// indexes keeps what was found of files' indexes between jobs (nil: none).
+	indexes *indexCache
+	// index is where the index behind the media starts (0: there is none),
+	// once looked is true: the job looks no more. Until then walked is how far
+	// the looking got: no index starts before it.
 	index  int64
+	walked int64
 	looked bool
 }
 
@@ -68,22 +73,86 @@ func (s *soundRead) behindMedia(at int64) bool {
 	if s.path == "" {
 		return false
 	}
-	if !s.looked {
+	if !s.looked && at >= s.walked {
+		s.look(at)
+	}
+	return s.looked && s.index > 0 && at >= s.index
+}
+
+// look finds the index behind the media, as far as it takes to answer for a
+// read that failed at at.
+func (s *soundRead) look(at int64) {
+	f, err := os.Open(s.path)
+	if err != nil {
 		s.looked = true
-		f, err := os.Open(s.path)
-		if err != nil {
-			return false
-		}
-		defer f.Close()
-		st, err := f.Stat()
-		if err != nil {
-			return false
-		}
-		if index, ok := mkvsub.IndexBehindMedia(f, st.Size(), s.walk); ok {
-			s.index = index
+		return
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		s.looked = true
+		return
+	}
+	key := indexKey{s.path, st.Size(), st.ModTime().UnixNano()}
+	if index, ok := s.indexes.get(key); ok {
+		s.index, s.looked = index, true
+		return
+	}
+	index, next, whole := mkvsub.IndexBehindMedia(f, st.Size(), s.walked, at, s.walk)
+	switch {
+	case whole:
+		s.index, s.looked = index, true
+		s.indexes.put(key, index)
+	case next > 0:
+		s.walked = next
+	default:
+		s.looked = true
+	}
+}
+
+// indexKey is a file as it was when its index was looked for.
+type indexKey struct {
+	path        string
+	size, mtime int64
+}
+
+// maxIndexes bounds the files an indexCache knows.
+const maxIndexes = 256
+
+// indexCache keeps, per file, where the index behind its media starts (0: there
+// is none), so that the walk to an index no SeekHead names is made once in a
+// worker process. It holds whole answers only.
+type indexCache struct {
+	mu sync.Mutex
+	m  map[indexKey]int64
+}
+
+func (c *indexCache) get(k indexKey) (int64, bool) {
+	if c == nil {
+		return 0, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	v, ok := c.m[k]
+	return v, ok
+}
+
+func (c *indexCache) put(k indexKey, index int64) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.m == nil {
+		c.m = map[indexKey]int64{}
+	}
+	if _, ok := c.m[k]; !ok && len(c.m) >= maxIndexes {
+		for old := range c.m { // any one
+			delete(c.m, old)
+			break
 		}
 	}
-	return s.index > 0 && at >= s.index
+	c.m[k] = index
 }
 
 // maxSkips bounds the failed reads one job reads on from.
