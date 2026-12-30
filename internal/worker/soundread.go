@@ -49,7 +49,8 @@ type soundRead struct {
 	// silenced: the job read on past the spot.
 	silenced bool
 	skips    int
-	// path is the file read ("": a rendition).
+	// path is the file read, as the path check resolved it ("": none, such as a
+	// rendition).
 	path string
 }
 
