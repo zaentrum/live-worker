@@ -19,9 +19,19 @@ package ffx
 #include <libavutil/dovi_meta.h>
 #include <libavutil/frame.h>
 #include <libavutil/opt.h>
+#include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
+static void ffx_drop_cache(const char *path) {
+#ifdef POSIX_FADV_DONTNEED
+	int fd = open(path, O_RDONLY);
+	if (fd < 0) return;
+	posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+	close(fd);
+#endif
+}
 static void ffx_flush(AVCodecContext *c) { avcodec_flush_buffers(c); }
 static int64_t ffx_frame_duration(AVFrame *f) { return f->duration; }
 static int64_t ffx_best_effort(AVFrame *f) { return f->best_effort_timestamp; }
@@ -72,6 +82,16 @@ static int ffx_io_error(AVFormatContext *c, int64_t *pos) {
 	c->pb->error = 0;
 	c->pb->eof_reached = 0;
 	return err;
+}
+static int ffx_reads_at_end(AVFormatContext *c) {
+	uint8_t b[4096];
+	AVIOContext *pb = c->pb;
+	if (!pb || !pb->seek || !pb->read_packet) return 0;
+	int64_t size = pb->seek(pb->opaque, 0, AVSEEK_SIZE);
+	if (size <= 0) return 0;
+	int n = size < (int64_t)sizeof(b) ? (int)size : (int)sizeof(b);
+	if (pb->seek(pb->opaque, size - n, SEEK_SET) < 0) return 0;
+	return pb->read_packet(pb->opaque, b, n) > 0;
 }
 static int ffx_index_at(AVStream *s, int64_t ts, int64_t *out) {
 	const AVIndexEntry *e = avformat_index_get_entry_from_timestamp(s, ts, AVSEEK_FLAG_BACKWARD);
@@ -184,6 +204,22 @@ func DolbyVisionProfile(s *astiav.Stream) int {
 // StreamStartTime is AVStream.start_time (stream time base).
 func StreamStartTime(s *astiav.Stream) int64 {
 	return int64(C.ffx_stream_start((*C.AVStream)(ptr(s))))
+}
+
+// DropCache asks the system to forget what it has cached of the file at path,
+// so that the next read of it goes to its storage. It is advice only, and
+// nothing where the system has no posix_fadvise.
+func DropCache(path string) {
+	p := C.CString(path)
+	defer C.free(unsafe.Pointer(p))
+	C.ffx_drop_cache(p)
+}
+
+// ReadsAtEnd says whether the input's last bytes can be read now. They are
+// read from the source itself, past the buffer and its short seeks, which
+// would read through what lies before. The input cannot be read on after it.
+func ReadsAtEnd(fc *astiav.FormatContext) bool {
+	return C.ffx_reads_at_end((*C.AVFormatContext)(ptr(fc))) != 0
 }
 
 // IndexAt is the timestamp (stream time base) of the demuxer's last index

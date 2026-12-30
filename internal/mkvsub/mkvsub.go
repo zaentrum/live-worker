@@ -40,6 +40,7 @@ const (
 	maxCues        = 32 << 20
 	maxTags        = 16 << 20
 	maxTopLevel    = 1000    // elements walked before the first Cluster
+	maxWalk        = 100_000 // top-level elements walked to an unnamed index
 	maxSeeks       = 64      // positions of the SeekHeads followed
 	maxTrackCount  = 512     // TrackEntry elements: an empty one is two bytes
 	maxEncodings   = 8       // content encodings of one track
@@ -322,24 +323,33 @@ func (f *File) seekHead(b []byte, add func(id uint32, at int64)) error {
 }
 
 // IndexBehindMedia is the byte the index (Cues) of the Matroska file r starts
-// at, by its SeekHead, when that lies behind the media. The index itself is not
-// read.
-func IndexBehindMedia(r io.ReaderAt, size int64) (int64, bool) {
-	f := &File{r: r, size: size}
+// at, when that lies behind the media: by its SeekHead, else by walking the
+// headers of the Clusters up to it. The index itself is not read.
+func IndexBehindMedia(r io.ReaderAt, size int64, o Options) (int64, bool) {
+	f := &File{r: r, size: size, o: o}
 	if f.open() != nil {
 		return 0, false
 	}
-	cues := int64(0)
+	cues, media := int64(0), int64(0)
 	pos := f.segment
-	for n := 0; pos < f.segmentEnd && n < maxTopLevel; n++ {
+	for n := 0; pos < f.segmentEnd && n < maxWalk; n++ {
 		h, err := f.header(pos)
-		if err != nil || h.size < 0 || h.size > f.segmentEnd {
+		if err != nil || media == 0 && n >= maxTopLevel {
 			break
 		}
-		if h.id == idCluster {
-			return cues, cues > pos
+		if media == 0 && h.id == idCluster {
+			if cues != 0 {
+				return cues, cues > pos
+			}
+			media = pos
 		}
-		if h.id == idSeekHead {
+		if media != 0 && h.id == idCues {
+			return pos, true
+		}
+		if h.size < 0 || h.size > f.segmentEnd {
+			break
+		}
+		if media == 0 && h.id == idSeekHead {
 			b, err := f.payload(pos, h, maxSmall)
 			if err != nil || f.seekHead(b, func(id uint32, at int64) {
 				if id == idCues {

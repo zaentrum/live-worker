@@ -375,12 +375,147 @@ func TestASoundSpotOfAFileWithNoIndexIsNotSilenceForAllThatFollows(t *testing.T)
 	}
 }
 
+// fastStart writes sdr.mp4 the times over as an MP4 with its header (moov) in
+// front, the sound up to soundTo seconds (0: all of it). spot says which bytes
+// hold the sound from from seconds to the sound's end.
+func fastStart(t *testing.T, times int, soundTo, from float64) (path string, spot, size int64) {
+	t.Helper()
+	td, err := testpkg.Testdata()
+	if err != nil {
+		t.Fatal(err)
+	}
+	path = filepath.Join(t.TempDir(), "f.mp4")
+	out, err := astiav.AllocOutputFormatContext(nil, "mp4", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer out.Free()
+	pb, err := astiav.OpenIOContext(path, astiav.NewIOContextFlags(astiav.IOContextFlagWrite), nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out.SetPb(pb)
+	pkt := astiav.AllocPacket()
+	defer pkt.Free()
+	for n := range times {
+		fc := astiav.AllocFormatContext()
+		if err := fc.OpenInput(filepath.Join(td, "sdr.mp4"), nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := fc.FindStreamInfo(nil); err != nil {
+			t.Fatal(err)
+		}
+		if n == 0 {
+			for _, s := range fc.Streams() {
+				to := out.NewStream(nil)
+				if err := s.CodecParameters().Copy(to.CodecParameters()); err != nil {
+					t.Fatal(err)
+				}
+				to.CodecParameters().SetCodecTag(0)
+				to.SetTimeBase(s.TimeBase())
+			}
+			opts := astiav.NewDictionary()
+			defer opts.Free()
+			_ = opts.Set("movflags", "faststart", 0)
+			if err := out.WriteHeader(opts); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for fc.ReadFrame(pkt) == nil {
+			in, to := fc.Streams()[pkt.StreamIndex()], out.Streams()[pkt.StreamIndex()]
+			at := float64(n)*13 + float64(pkt.Pts())*in.TimeBase().Float64()
+			if soundTo > 0 && at >= soundTo && in.CodecParameters().MediaType() == astiav.MediaTypeAudio {
+				pkt.Unref()
+				continue
+			}
+			pkt.RescaleTs(in.TimeBase(), to.TimeBase())
+			shift := toTB(float64(n)*13, to.TimeBase())
+			pkt.SetPts(pkt.Pts() + shift)
+			pkt.SetDts(pkt.Dts() + shift)
+			pkt.SetPos(-1)
+			if err := out.WriteInterleavedFrame(pkt); err != nil {
+				t.Fatal(err)
+			}
+		}
+		fc.CloseInput()
+		fc.Free()
+	}
+	if err := out.WriteTrailer(); err != nil {
+		t.Fatal(err)
+	}
+	if err := pb.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	fc := astiav.AllocFormatContext()
+	defer fc.Free()
+	if err := fc.OpenInput(path, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	defer fc.CloseInput()
+	var first, end int64
+	for fc.ReadFrame(pkt) == nil {
+		s := fc.Streams()[pkt.StreamIndex()]
+		if s.CodecParameters().MediaType() == astiav.MediaTypeAudio && float64(pkt.Pts())*s.TimeBase().Float64() >= from {
+			if first == 0 {
+				first = pkt.Pos()
+			}
+			end = pkt.Pos() + int64(pkt.Size())
+		}
+		pkt.Unref()
+	}
+	return path, first, end - first
+}
+
+// A source that reads nothing from a point on, to its end, is away from there:
+// a faststart MP4, which still opens, is not answered with silence, and its
+// failed segments open the circuit.
+func TestASoundSourceThatFailsFromAPointOnIsNotSilence(t *testing.T) {
+	path, at, _ := fastStart(t, 2, 0, 8)
+	st, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := supervised(t, readFault{Path: path, At: at, Size: st.Size()})
+	if s := silent(t, sound(t, c, path, 0)); s != 0 {
+		t.Errorf("the segment before the spot: %.2f s silent", s)
+	}
+	for _, start := range []float64{6, 12, 18} {
+		o, err := trySound(c, path, start)
+		if client.ClassOf(err) != api.ClassInternal {
+			silence := -1.0
+			if err == nil {
+				silence = silent(t, o)
+			}
+			t.Errorf("segment at %v s: %v, %.2f s silent; want a failure", start, err, silence)
+		}
+	}
+	if _, err := trySound(c, path, 0.5); client.ClassOf(err) != api.ClassCircuit {
+		t.Errorf("after three failed segments: %v, want the circuit open", err)
+	}
+}
+
+// A spot that takes the last of the sound, in a file that reads at its end, is
+// a damaged file and no dead source: it is silence.
+func TestASoundSpotAtTheSoundsEndIsSilence(t *testing.T) {
+	path, at, size := fastStart(t, 1, 9, 8)
+	got := sound(t, supervised(t, readFault{Path: path, At: at, Size: size}), path, 6)
+	if s := silent(t, got); s < 3.5 || s > 4.5 || got.Attempts != 3 || got.Result.Note == "" {
+		t.Errorf("%.2f s silent, %d attempts, note %q", s, got.Attempts, got.Result.Note)
+	}
+}
+
 // A damaged index at the file's end takes no sound, however far the track ends
-// before the picture: every segment is made at the first try, as from a whole
-// file.
+// before the picture, whether a SeekHead names it or not: every segment is made
+// at the first try, as from a whole file.
 func TestASoundFileWithADamagedIndexIsWhole(t *testing.T) {
-	for _, short := range []float64{0, 0.6, 3} {
-		path, _ := soundFile(t, soundSeconds-short, 0)
+	for _, f := range []struct {
+		short   float64
+		unnamed bool
+	}{{0, false}, {0.6, false}, {3, false}, {0, true}, {3, true}} {
+		short := f.short
+		path := writeSeekFile(t, t.TempDir(), "f", seekSpec{seconds: soundSeconds, picture: true, padding: 4000, unnamed: f.unnamed,
+			audio: []seekTrack{{clip: "sdr.mp4", to: soundSeconds - short}}})
 		b, err := os.ReadFile(path)
 		if err != nil {
 			t.Fatal(err)
@@ -394,7 +529,8 @@ func TestASoundFileWithADamagedIndexIsWhole(t *testing.T) {
 			}
 			got := sound(t, c, path, start)
 			if s := silent(t, got); math.Abs(s-want) > 0.1 || got.Attempts != 1 || got.Result.Note != "" {
-				t.Errorf("sound %v s short, segment at %v s: %.2f s silent, %d attempts, note %q", short, start, s, got.Attempts, got.Result.Note)
+				t.Errorf("sound %v s short, index unnamed %v, segment at %v s: %.2f s silent, %d attempts, note %q",
+					short, f.unnamed, start, s, got.Attempts, got.Result.Note)
 			}
 		}
 	}

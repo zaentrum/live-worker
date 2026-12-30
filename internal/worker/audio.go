@@ -12,7 +12,9 @@ import (
 	"github.com/zaentrum/live-worker/api"
 	"github.com/zaentrum/live-worker/cmaf"
 	"github.com/zaentrum/live-worker/internal/media"
+	"github.com/zaentrum/live-worker/internal/mkvsub"
 	"github.com/zaentrum/live-worker/internal/seg"
+	"github.com/zaentrum/live-worker/internal/worker/ffx"
 )
 
 // audioJob produces one segment of the stereo AAC rendition of an audio
@@ -126,7 +128,8 @@ func (w *worker) runAudio(ctx context.Context, j *jobState, req api.Request, sp 
 	if err != nil {
 		path = ""
 	}
-	sound := &soundRead{silenceAt: req.SilenceAt, at: max(0, from) + in.origin - pictureMargins[0], end: to + in.origin, path: path}
+	sound := &soundRead{silenceAt: req.SilenceAt, at: max(0, from) + in.origin - pictureMargins[0], end: to + in.origin, path: path,
+		walk: mkvsub.Options{Check: func() error { return j.check(ctx) }, Progress: j.progress}}
 	in.listen(sound)
 	ok := false
 	defer func() {
@@ -163,6 +166,21 @@ func (w *worker) runAudio(ctx context.Context, j *jobState, req api.Request, sp 
 		return nil, err
 	}
 	decOK = true
+	// No sound was read after the spot. A source that does not read at its end
+	// either has failed from the spot on: that is no spot to answer with
+	// silence.
+	if sound.past {
+		// The file's end may be cached from this job or an earlier one, and
+		// would be read though the storage is gone. Not every cache is dropped
+		// by this (such as a file server's own), and a rendition has no one
+		// file to drop.
+		if sound.path != "" {
+			ffx.DropCache(sound.path)
+		}
+		if !ffx.ReadsAtEnd(in.fc) {
+			return nil, sound.spot
+		}
+	}
 	if a.graph != nil {
 		if err := a.src.AddFrame(nil, astiav.NewBuffersrcFlags()); err != nil {
 			return nil, fmt.Errorf("filter eof: %w", err)

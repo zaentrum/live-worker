@@ -17,7 +17,8 @@ import (
 // job fails, and the supervisor tries it again. When every try fails at one
 // spot, the source is damaged there: the last try reads on past it, and what it
 // could not read is silence. Where it cannot get past (a Matroska file with no
-// index), it fails: silence for all that follows is never answered.
+// index, or a source that reads neither sound after the spot nor its own end),
+// it fails: silence for all that follows is never answered.
 //
 // Only what reading the sound meets counts. A seek that fails is answered by
 // the seek's caller, which then reads.
@@ -52,6 +53,13 @@ type soundRead struct {
 	// path is the file read, as the path check resolved it ("": none, such as a
 	// rendition).
 	path string
+	// walk is how the file's index is looked for: what ends the looking, and
+	// what it tells of its reads.
+	walk mkvsub.Options
+	// index is where the index behind the media starts, once looked for
+	// (0: there is none).
+	index  int64
+	looked bool
 }
 
 // behindMedia says whether a read that failed at at was of a Matroska file's
@@ -60,17 +68,22 @@ func (s *soundRead) behindMedia(at int64) bool {
 	if s.path == "" {
 		return false
 	}
-	f, err := os.Open(s.path)
-	if err != nil {
-		return false
+	if !s.looked {
+		s.looked = true
+		f, err := os.Open(s.path)
+		if err != nil {
+			return false
+		}
+		defer f.Close()
+		st, err := f.Stat()
+		if err != nil {
+			return false
+		}
+		if index, ok := mkvsub.IndexBehindMedia(f, st.Size(), s.walk); ok {
+			s.index = index
+		}
 	}
-	defer f.Close()
-	st, err := f.Stat()
-	if err != nil {
-		return false
-	}
-	index, ok := mkvsub.IndexBehindMedia(f, st.Size())
-	return ok && at >= index
+	return s.index > 0 && at >= s.index
 }
 
 // maxSkips bounds the failed reads one job reads on from.
