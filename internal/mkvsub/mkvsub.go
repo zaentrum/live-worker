@@ -116,13 +116,22 @@ type Track struct {
 // file r of size bytes.
 func Open(r io.ReaderAt, size int64, o Options) (*File, error) {
 	f := &File{r: r, size: size, o: o, scale: 1_000_000, stats: map[uint64]*trackStats{}}
+	if err := f.open(); err != nil {
+		return nil, err
+	}
+	return f, f.walk()
+}
+
+// open reads the EBML header and finds the Segment.
+func (f *File) open() error {
+	size := f.size
 	head, err := f.readAt(0, min(int64(headRead), size))
 	if err != nil {
-		return nil, err
+		return err
 	}
 	h, ok := readHeader(head)
 	if !ok || h.id != idEBML || h.size < 0 || h.size > int64(len(head)-h.hlen) {
-		return nil, unproven("no EBML header")
+		return unproven("no EBML header")
 	}
 	docType := ""
 	if err := children(head[h.hlen:h.hlen+int(h.size)], func(id uint32, data []byte) error {
@@ -131,22 +140,22 @@ func Open(r io.ReaderAt, size int64, o Options) (*File, error) {
 		}
 		return nil
 	}); err != nil {
-		return nil, err
+		return err
 	}
 	if docType != "matroska" && docType != "webm" {
-		return nil, unproven("doctype %q", docType)
+		return unproven("doctype %q", docType)
 	}
 	pos := int64(h.hlen) + h.size
 	seg, ok := readHeader(head[pos:])
 	if !ok || seg.id != idSegment {
-		return nil, unproven("no Segment")
+		return unproven("no Segment")
 	}
 	f.segment = pos + int64(seg.hlen)
 	f.segmentEnd = size
 	if seg.size >= 0 && seg.size < size-f.segment {
 		f.segmentEnd = f.segment + seg.size
 	}
-	return f, f.walk()
+	return nil
 }
 
 // readAt is the n bytes at pos, fewer at the end of the file.
@@ -224,7 +233,7 @@ func (f *File) walk() error {
 		}
 		switch h.id {
 		case idSeekHead:
-			return f.seekHead(b, func(at int64) {
+			return f.seekHead(b, func(_ uint32, at int64) {
 				if len(seeks) < maxSeeks {
 					seeks = append(seeks, at)
 				}
@@ -283,7 +292,7 @@ func (f *File) walk() error {
 
 // seekHead hands the positions a SeekHead names for the elements Open reads
 // to add.
-func (f *File) seekHead(b []byte, add func(int64)) error {
+func (f *File) seekHead(b []byte, add func(id uint32, at int64)) error {
 	return children(b, func(id uint32, data []byte) error {
 		if id != idSeek {
 			return nil
@@ -305,11 +314,44 @@ func (f *File) seekHead(b []byte, add func(int64)) error {
 		switch target {
 		case idSeekHead, idInfo, idTracks, idCues, idTags:
 			if has && at < uint64(f.segmentEnd-f.segment) {
-				add(f.segment + int64(at))
+				add(uint32(target), f.segment+int64(at))
 			}
 		}
 		return nil
 	})
+}
+
+// IndexBehindMedia is the byte the index (Cues) of the Matroska file r starts
+// at, by its SeekHead, when that lies behind the media. The index itself is not
+// read.
+func IndexBehindMedia(r io.ReaderAt, size int64) (int64, bool) {
+	f := &File{r: r, size: size}
+	if f.open() != nil {
+		return 0, false
+	}
+	cues := int64(0)
+	pos := f.segment
+	for n := 0; pos < f.segmentEnd && n < maxTopLevel; n++ {
+		h, err := f.header(pos)
+		if err != nil || h.size < 0 || h.size > f.segmentEnd {
+			break
+		}
+		if h.id == idCluster {
+			return cues, cues > pos
+		}
+		if h.id == idSeekHead {
+			b, err := f.payload(pos, h, maxSmall)
+			if err != nil || f.seekHead(b, func(id uint32, at int64) {
+				if id == idCues {
+					cues = at
+				}
+			}) != nil {
+				break
+			}
+		}
+		pos += int64(h.hlen) + h.size
+	}
+	return 0, false
 }
 
 // epoch is what DateUTC counts its nanoseconds from.

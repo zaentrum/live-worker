@@ -38,8 +38,6 @@ type result struct {
 	class    string // "" on success
 	errBody  api.ErrorBody
 	attempts int
-	// damaged: every try failed to read the source at one spot.
-	damaged bool
 }
 
 // flight is a job in flight, shared by the identical requests that join it.
@@ -150,12 +148,6 @@ func (s *Supervisor) lead(f *flight, j *job) *result {
 		s.breaker.failure(j.source, key, trial)
 		s.breaker.say(j.source, j.asked)
 	case api.ClassInternal:
-		if r.damaged {
-			// One spot of the file, not the source: its other segments stay
-			// to be had.
-			s.breaker.abandon(j.source, trial)
-			break
-		}
 		// Every attempt failed on its worker process: when the source is
 		// what kills them, it should stop costing workers too.
 		s.breaker.failure(j.source, j.key, trial)
@@ -305,9 +297,7 @@ func (s *Supervisor) run(fctx context.Context, j *job) *result {
 				continue
 			}
 			if launched >= s.cfg.Attempts || fctx.Err() != nil {
-				r := s.failed(last, launched)
-				r.damaged = launched > 1 && sameSpot(unread, launched) != nil
-				return r
+				return s.failed(last, launched)
 			}
 			if o.backoff > 0 {
 				sleepCtx(fctx, o.backoff)
