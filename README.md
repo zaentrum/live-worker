@@ -171,8 +171,13 @@ tried again. When every try fails at one spot, the source is damaged there: the
 last try reads on past it, answers 200 with silence for what it could not read,
 and says so in the result's `note`. In a Matroska file reading goes on at the
 next place its index names, so the silence can be seconds longer than the spot;
-without an index, what lies behind the spot fails (502). With
-`LIVE_WORKER_ATTEMPTS=1` there is no second try, and no silence.
+without an index, what lies behind the spot fails (502). A segment also fails
+when it has no sound after the spot and the source's last bytes cannot be read:
+the source has then failed from the spot on. Where those bytes still come from a
+cache, the segment is answered with silence. A Matroska file's index, stored
+after its media, holds no sound: when it cannot be read, no segment fails and
+none gets silence for it. With `LIVE_WORKER_ATTEMPTS=1` there is no second try,
+and no silence.
 
 ### Media roots
 

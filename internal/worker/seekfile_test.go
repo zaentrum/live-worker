@@ -31,6 +31,7 @@ type seekSpec struct {
 	padding  int // bytes of filler in each picture frame, to give the file weight
 	cover    bool
 	noIndex  bool // no Cues
+	unnamed  bool // Cues that no SeekHead names
 	audio    []seekTrack
 }
 
@@ -252,7 +253,7 @@ func writeSeekFile(t *testing.T, dir, name string, s seekSpec) string {
 		return el(0x114D9B74, el(0x4DBB, el(0x53AB, []byte{0x1C, 0x53, 0xBB, 0x6B}), elUint(0x53AC, cues)))
 	}
 	before := len(head)
-	if !s.noIndex {
+	if !s.noIndex && !s.unnamed {
 		before += len(seekHead(0))
 	}
 
@@ -290,7 +291,10 @@ func writeSeekFile(t *testing.T, dir, name string, s seekSpec) string {
 			points = append(points, el(0xBB, elUint(0xB3, uint64(c.ms)),
 				el(0xB7, elUint(0xF7, uint64(c.track)), elUint(0xF1, c.pos)))...)
 		}
-		segment = slices.Concat(seekHead(uint64(before+len(clusters))), segment, el(0x1C53BB6B, points))
+		segment = slices.Concat(segment, el(0x1C53BB6B, points))
+		if !s.unnamed {
+			segment = slices.Concat(seekHead(uint64(before+len(clusters))), segment)
+		}
 	}
 	file := slices.Concat(el(0x1A45DFA3, elUint(0x4286, 1), elUint(0x42F7, 1), elUint(0x42F2, 4), elUint(0x42F3, 8),
 		elStr(0x4282, "matroska"), elUint(0x4287, 4), elUint(0x4285, 2)), el(0x18538067, segment))
